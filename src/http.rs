@@ -81,6 +81,8 @@ pub fn router(engine: Engine, cfg: Arc<Config>, token: &str) -> Router {
     };
     Router::new()
         .route("/", get(index))
+        .route("/panel.css", get(panel_css))
+        .route("/panel.js", get(panel_js))
         .route("/health", get(health))
         .route("/official/webhook", post(official_webhook))
         .route("/api/status", get(status))
@@ -125,6 +127,7 @@ async fn official_webhook(State(s): State<AppState>, headers: HeaderMap, body: B
 }
 async fn authenticate(State(s): State<AppState>, req: Request<Body>, next: Next) -> Response {
     if req.method() == Method::GET && req.uri().path() == "/"
+        || req.method() == Method::GET && matches!(req.uri().path(), "/panel.css" | "/panel.js")
         || req.uri().path() == "/health"
         || req.uri().path() == "/official/webhook"
             && s.cfg.official.enabled
@@ -155,6 +158,26 @@ fn constant_eq(a: &str, b: &str) -> bool {
 }
 async fn index() -> Html<&'static str> {
     Html(include_str!("panel.html"))
+}
+async fn panel_css() -> Response {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            HeaderValue::from_static("text/css; charset=utf-8"),
+        )],
+        include_str!("panel.css"),
+    )
+        .into_response()
+}
+async fn panel_js() -> Response {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            HeaderValue::from_static("text/javascript; charset=utf-8"),
+        )],
+        include_str!("panel.js"),
+    )
+        .into_response()
 }
 async fn health() -> Json<Value> {
     Json(json!({"ok":true,"time":now()}))
@@ -616,6 +639,27 @@ mod tests {
         let store = Store::open(Path::new(":memory:")).unwrap();
         let engine = Engine::new(cfg.clone(), store).unwrap();
         let app = router(engine, cfg, "a sufficiently long test token value");
+        for (uri, content_type) in [
+            ("/", "text/html"),
+            ("/panel.css", "text/css; charset=utf-8"),
+            ("/panel.js", "text/javascript; charset=utf-8"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            if uri != "/" {
+                assert_eq!(
+                    response
+                        .headers()
+                        .get(axum::http::header::CONTENT_TYPE)
+                        .unwrap(),
+                    content_type
+                );
+            }
+        }
         let response = app
             .clone()
             .oneshot(
