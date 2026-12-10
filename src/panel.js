@@ -1,5 +1,6 @@
 const $ = (selector, root = document) => root.querySelector(selector);
-const el = (tag, attrs = {}, children = []) => {
+
+function h(tag, attrs = {}, children = []) {
   const node = document.createElement(tag);
   for (const [key, value] of Object.entries(attrs)) {
     if (value == null) continue;
@@ -13,7 +14,7 @@ const el = (tag, attrs = {}, children = []) => {
     node.append(child instanceof Node ? child : document.createTextNode(String(child)));
   }
   return node;
-};
+}
 
 const iconMarkup = {
   'activity': '<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>',
@@ -38,6 +39,7 @@ const iconMarkup = {
   'menu': '<path d="M4 6h16M4 12h16M4 18h16"/>',
   'messages-square': '<path d="M21 15a4 4 0 0 1-4 4H7l-4 3V7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4z"/><path d="M8 9h8m-8 4h5"/>',
   'mic': '<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2m-7 9v3m-4 0h8"/>',
+  'moon': '<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/>',
   'pause': '<rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/>',
   'pencil': '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z"/>',
   'play': '<path d="m7 4 14 8-14 8z"/>',
@@ -51,39 +53,47 @@ const iconMarkup = {
   'settings': '<path d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z"/><path d="m19.4 15 .1.1 1.4 1.1-1.4 2.4-1.8-.6a8 8 0 0 1-1.5.9l-.3 1.9h-2.8l-.3-1.9a8 8 0 0 1-1.5-.9l-1.8.6-1.4-2.4L7.5 15a8 8 0 0 1 0-1.8L6.1 12l1.4-2.4 1.8.6a8 8 0 0 1 1.5-.9l.3-1.9h2.8l.3 1.9a8 8 0 0 1 1.5.9l1.8-.6 1.4 2.4-1.4 1.2a8 8 0 0 1-.1 1.8Z"/>',
   'shield-check': '<path d="M12 22s8-4 8-11V5l-8-3-8 3v6c0 7 8 11 8 11Z"/><path d="m9 12 2 2 4-4"/>',
   'speech': '<path d="M21 11.5a8.4 8.4 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.4 8.4 0 0 1-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.4 8.4 0 0 1 3.8-.9h.5a8.5 8.5 0 0 1 8 8v.5Z"/>',
+  'sun': '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4m11.4-11.4 1.4-1.4"/>',
   'trash-2': '<path d="M3 6h18m-2 0-.9 14H5.9L5 6m4 0V4h6v2m-5 4v6m4-6v6"/>',
   'upload': '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4m4-5 5-5 5 5m-5-5v12"/>',
   'x': '<path d="m18 6-12 12M6 6l12 12"/>',
   'bot': '<path d="M12 8V4H8"/><rect x="4" y="8" width="16" height="12" rx="2"/><path d="M2 14h2m16 0h2M9 13h.01M15 13h.01"/>'
 };
 
+const SVG_NS = 'http://www.w3.org/2000/svg';
+function svgIcon(name, className = '') {
+  const paths = iconMarkup[name];
+  if (!paths) return null;
+  const node = document.createElementNS(SVG_NS, 'svg');
+  node.setAttribute('viewBox', '0 0 24 24');
+  node.setAttribute('width', '18');
+  node.setAttribute('height', '18');
+  node.setAttribute('fill', 'none');
+  node.setAttribute('stroke', 'currentColor');
+  node.setAttribute('stroke-width', '1.8');
+  node.setAttribute('stroke-linecap', 'round');
+  node.setAttribute('stroke-linejoin', 'round');
+  node.setAttribute('aria-hidden', 'true');
+  if (className) node.setAttribute('class', className);
+  node.innerHTML = paths;
+  return node;
+}
 function hydrateIcons(root = document) {
   root.querySelectorAll('[data-icon]').forEach(slot => {
-    const paths = iconMarkup[slot.dataset.icon];
-    if (!paths) return;
-    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    svg.setAttribute('viewBox', '0 0 24 24');
-    svg.setAttribute('width', '18');
-    svg.setAttribute('height', '18');
-    if (slot.className) svg.setAttribute('class', slot.className);
-    svg.setAttribute('fill', 'none');
-    svg.setAttribute('stroke', 'currentColor');
-    svg.setAttribute('stroke-width', '1.8');
-    svg.setAttribute('stroke-linecap', 'round');
-    svg.setAttribute('stroke-linejoin', 'round');
-    svg.setAttribute('aria-hidden', 'true');
-    svg.innerHTML = paths;
-    slot.replaceWith(svg);
+    const node = svgIcon(slot.dataset.icon, slot.className);
+    if (node) slot.replaceWith(node);
   });
 }
+function icon(name) { return h('i', { 'data-icon': name, 'aria-hidden': 'true' }); }
 
-let token = sessionStorage.getItem('aurabot-token') || '';
-let data = {};
-let page = 'overview';
-let selectedSession = '';
-let people = {};
-let toastTimer;
-const names = {
+const state = {
+  token: sessionStorage.getItem('aurabot-token') || '',
+  data: {},
+  page: 'overview',
+  session: '',
+  personas: {}
+};
+const pageNames = {
   overview: '概览', chats: '会话', persona: '人格', memory: '记忆',
   stickers: '表情包', voice: '语音', proactive: '主动搭话',
   permissions: '权限', system: '系统'
@@ -94,8 +104,9 @@ const iconByLabel = [
   [/编辑/, 'pencil'], [/删除|清除/, 'trash-2'], [/添加/, 'plus'], [/搜索/, 'search'],
   [/插话/, 'arrow-right'], [/清理/, 'rotate-ccw'], [/连接/, 'arrow-right']
 ];
+const memoryKinds = { fact: '事实', profile: '人物档案', experience: '相处经验', style: '说话方式' };
 
-function icon(name) { return el('i', { 'data-icon': name, 'aria-hidden': 'true' }); }
+let toastTimer;
 function showToast(message) {
   const node = $('#toast');
   if (!node) return;
@@ -106,7 +117,7 @@ function showToast(message) {
 }
 function reportError(error) {
   if (error?.status === 401) {
-    token = '';
+    state.token = '';
     sessionStorage.removeItem('aurabot-token');
     showLogin(error.message);
     return;
@@ -118,66 +129,97 @@ function guarded(fn) {
     try { return await fn(event); } catch (error) { reportError(error); }
   };
 }
+
+/* 主题 */
+function applyTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  try { localStorage.setItem('dfybot-theme', theme); } catch (error) {}
+  $('#themeColor')?.setAttribute('content', theme === 'light' ? '#f3f6fb' : '#070b14');
+  const button = $('#theme');
+  if (!button) return;
+  const label = theme === 'light' ? '切换到深色' : '切换到浅色';
+  button.title = label;
+  button.setAttribute('aria-label', label);
+  button.replaceChildren(icon(theme === 'light' ? 'moon' : 'sun'));
+  hydrateIcons(button);
+}
+function toggleTheme() {
+  applyTheme(document.documentElement.dataset.theme === 'light' ? 'dark' : 'light');
+}
+
+/* 通用组件 */
 function button(label, fn, kind = '', iconName = '') {
   const match = iconByLabel.find(([pattern]) => pattern.test(label));
-  const node = el('button', { type: 'button', class: kind, 'aria-label': label, title: label });
+  const node = h('button', { type: 'button', class: kind, 'aria-label': label, title: label });
   const selectedIcon = iconName || match?.[1];
   if (selectedIcon) node.append(icon(selectedIcon));
-  if (label) node.append(el('span', { class: 'button-label', text: label }));
+  if (label) node.append(h('span', { class: 'button-label', text: label }));
   node.addEventListener('click', guarded(fn));
   hydrateIcons(node);
   return node;
 }
 function field(title, control, className = '') {
-  return el('label', { class: `field ${className}`.trim() }, [el('span', { text: title }), control]);
+  return h('label', { class: `field ${className}`.trim() }, [h('span', { text: title }), control]);
 }
-function input(value, attrs = {}) { return el('input', { ...attrs, value: String(value ?? '') }); }
+function input(value, attrs = {}) { return h('input', { ...attrs, value: String(value ?? '') }); }
 function toggle(title, value) {
-  const label = el('label', { class: 'toggle' });
+  const label = h('label', { class: 'toggle' });
   const control = input('', { type: 'checkbox', 'aria-label': title });
   control.checked = !!value;
-  label.append(control, el('span', { text: title }));
+  label.append(control, h('span', { text: title }));
   return [label, control];
 }
 function select(options, value = '') {
-  const node = el('select');
-  options.forEach(([key, label]) => node.append(el('option', { value: key, text: label })));
-  node.value = value ?? '';
+  const node = h('select');
+  options.forEach(([key, label]) => node.append(h('option', { value: key, text: label })));
+  const wanted = value ?? '';
+  node.value = options.some(([key]) => key === wanted) ? wanted : (options[0]?.[0] ?? '');
   return node;
 }
 function heading(title, subtitle = '', actions = []) {
-  return el('div', { class: 'pagehead' }, [
-    el('div', {}, [el('h1', { text: title }), ...(subtitle ? [el('div', { class: 'sub', text: subtitle })] : [])]),
-    el('div', { class: 'row-actions' }, actions)
+  return h('div', { class: 'pagehead' }, [
+    h('div', {}, [h('h1', { text: title }), ...(subtitle ? [h('div', { class: 'sub', text: subtitle })] : [])]),
+    h('div', { class: 'row-actions' }, actions)
   ]);
 }
 function section(title, content, action = null) {
-  const titleRow = el('div', { class: 'section-title' }, [el('span', { text: title })]);
+  const titleRow = h('div', { class: 'section-title' }, [h('span', { text: title })]);
   if (action) titleRow.append(action);
-  const body = el('div', { class: 'section-body' });
+  const body = h('div', { class: 'section-body' });
   if (Array.isArray(content)) body.append(...content);
   else if (content) body.append(content);
-  return el('section', { class: 'section' }, [titleRow, body]);
+  return h('section', { class: 'section' }, [titleRow, body]);
 }
 function table(headers, rows) {
-  const header = el('tr', {}, headers.map(label => el('th', { text: label })));
-  const body = el('tbody');
+  const header = h('tr', {}, headers.map(label => h('th', { text: label })));
+  const body = h('tbody');
   rows.forEach(row => {
     if (row instanceof Node) { body.append(row); return; }
     const cells = Array.isArray(row) ? row : [row];
-    body.append(el('tr', {}, cells.map(value => value instanceof Node ? value : el('td', { text: value }))));
+    body.append(h('tr', {}, cells.map(value => value instanceof Node ? value : h('td', { text: value }))));
   });
-  return el('div', { class: 'table-wrap' }, [el('table', {}, [el('thead', {}, [header]), body])]);
+  return h('div', { class: 'table-wrap' }, [h('table', {}, [h('thead', {}, [header]), body])]);
 }
-function td(value, className = '') { return el('td', { class: className, text: value }); }
-function tag(label, tone = '') { return el('span', { class: `tag ${tone}`.trim(), text: label }); }
+function td(value, className = '') { return h('td', { class: className, text: value }); }
+function tag(label, tone = '') { return h('span', { class: `tag ${tone}`.trim(), text: label }); }
 function empty(title, detail = '') {
-  const node = el('div', { class: 'empty' }, [el('span', { class: 'empty-icon', 'data-icon': 'inbox' }), el('div', { class: 'empty-title', text: title })]);
-  if (detail) node.append(el('div', { class: 'sub', text: detail }));
+  const node = h('div', { class: 'empty' }, [h('span', { class: 'empty-icon', 'data-icon': 'inbox' }), h('div', { class: 'empty-title', text: title })]);
+  if (detail) node.append(h('div', { class: 'sub', text: detail }));
   hydrateIcons(node);
   return node;
 }
+function notice(iconName, text) {
+  return h('div', { class: 'notice' }, [h('span', { class: 'notice-icon', 'data-icon': iconName }), h('span', { class: 'sub', text })]);
+}
+function traceList(logs, fallback) {
+  if (!logs.length) return empty(fallback);
+  return h('div', { class: 'trace-list' }, logs.map(log => h('div', { class: 'trace' }, [
+    h('span', { class: 'mono', text: fmt(log.timestamp) }), tag(log.kind), h('span', { text: log.detail })
+  ])));
+}
 function fmt(timestamp) { return new Date((timestamp || 0) * 1000).toLocaleString(); }
+
+/* 外壳 */
 function setNavOpen(open) {
   document.body.classList.toggle('nav-open', open);
   $('#menu')?.setAttribute('aria-expanded', String(open));
@@ -186,22 +228,25 @@ function setNavOpen(open) {
 function showLogin(message = '') {
   $('#login')?.classList.remove('hidden');
   $('#loginError').textContent = message;
-  $('#token').value = token;
+  $('#token').value = state.token;
   setTimeout(() => $('#token')?.focus(), 0);
 }
 function updateStatus() {
-  $('#dot').className = `dot ${data.enabled ? 'on' : ''}`.trim();
-  $('#health').textContent = data.enabled ? (data.dry_run ? '试运行中' : '运行中') : '已暂停';
+  const { enabled, dry_run: dryRun } = state.data;
+  $('#dot').className = `dot ${enabled ? 'on' : ''}`.trim();
+  $('#health').textContent = enabled ? (dryRun ? '试运行中' : '运行中') : '已暂停';
   const toggleButton = $('#toggle');
-  toggleButton.replaceChildren(icon(data.enabled ? 'pause' : 'play'), el('span', { class: 'button-label', text: data.enabled ? '暂停' : '启动' }));
-  toggleButton.classList.toggle('primary', !data.enabled);
-  $('#dry').classList.toggle('primary', !!data.dry_run);
+  toggleButton.replaceChildren(icon(enabled ? 'pause' : 'play'), h('span', { class: 'button-label', text: enabled ? '暂停' : '启动' }));
+  toggleButton.classList.toggle('primary', !enabled);
+  $('#dry').classList.toggle('primary', !!dryRun);
   $('#lastSync').textContent = `更新于 ${new Date().toLocaleTimeString()}`;
   hydrateIcons(toggleButton);
 }
+
+/* 数据 */
 async function api(path, options = {}) {
   const headers = {
-    Authorization: `Bearer ${token}`,
+    Authorization: `Bearer ${state.token}`,
     ...(options.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
     ...options.headers
   };
@@ -225,7 +270,7 @@ async function saveSettings(patch) {
 }
 async function refresh({ quiet = false, preserveEditor = false } = {}) {
   try {
-    data = await api('/status');
+    state.data = await api('/status');
     updateStatus();
     $('#login').classList.add('hidden');
     if (!preserveEditor || !$('#content').contains(document.activeElement)) await render();
@@ -238,187 +283,195 @@ async function refresh({ quiet = false, preserveEditor = false } = {}) {
 }
 async function render() {
   const content = $('#content');
-  const renderers = { overview, chats, persona, memory, stickers, voice, proactive, permissions, system };
-  $('#title').textContent = names[page] || names.overview;
+  $('#title').textContent = pageNames[state.page] || pageNames.overview;
   content.replaceChildren();
-  await (renderers[page] || overview)(content);
+  await (views[state.page] || overview)(content);
   hydrateIcons(content);
 }
 function go(nextPage) {
-  if (!names[nextPage]) return;
-  page = nextPage;
-  document.querySelectorAll('#nav button[data-page]').forEach(node => node.classList.toggle('active', node.dataset.page === page));
+  if (!pageNames[nextPage]) return;
+  state.page = nextPage;
+  document.querySelectorAll('#nav button[data-page]').forEach(node => node.classList.toggle('active', node.dataset.page === state.page));
   setNavOpen(false);
   render().catch(reportError);
 }
 
+/* 视图 */
 async function overview(content) {
   const [sessions, logs, settings] = await Promise.all([api('/sessions?limit=8'), api('/traces?limit=12'), api('/settings')]);
-  const metrics = el('div', { class: 'metrics' });
-  const enabledChannels = Number(!!data.onebot_enabled) + Number(!!data.official_enabled);
+  const metrics = h('div', { class: 'metrics' });
+  const enabledChannels = Number(!!state.data.onebot_enabled) + Number(!!state.data.official_enabled);
   [
     ['最近会话', sessions.length, '最多展示 8 条', 'messages-square', 'blue'],
     ['表情包', settings.sticker_count, '当前收藏数量', 'image', 'yellow'],
     ['启用渠道', enabledChannels, 'OneBot 与 QQ 官方机器人', 'radio', 'green'],
     ['语音回复', settings.voice_replies ? '开启' : '关闭', '回复策略', 'mic', settings.voice_replies ? 'green' : '']
   ].forEach(([label, value, note, iconName, tone]) => {
-    metrics.append(el('div', { class: 'metric' }, [
-      el('span', { class: `metric-icon ${tone}`.trim(), 'data-icon': iconName }),
-      el('div', { class: 'metric-label', text: label }), el('div', { class: 'metric-value', text: value }), el('div', { class: 'sub', text: note })
+    metrics.append(h('div', { class: 'metric' }, [
+      h('span', { class: `metric-icon ${tone}`.trim(), 'data-icon': iconName }),
+      h('div', { class: 'metric-label', text: label }), h('div', { class: 'metric-value', text: value }), h('div', { class: 'sub', text: note })
     ]));
   });
-  const connections = el('div', { class: 'connection-list' });
+  const connections = h('div', { class: 'connection-list' });
   [
-    ['OneBot', data.onebot_enabled, '反向 WebSocket', 'radio'],
-    ['QQ 官方机器人', data.official_enabled, 'Webhook / Gateway', 'bot'],
-    ['语音识别', data.voice_enabled, 'ASR', 'mic'],
+    ['OneBot', state.data.onebot_enabled, '反向 WebSocket', 'radio'],
+    ['QQ 官方机器人', state.data.official_enabled, 'Webhook / Gateway', 'bot'],
+    ['语音识别', state.data.voice_enabled, 'ASR', 'mic'],
     ['语音回复', settings.voice_replies, 'TTS 策略', 'audio-lines']
   ].forEach(([label, enabled, detail, iconName]) => {
-    const row = el('div', { class: 'connection-row' }, [
-      el('span', { class: 'connection-icon', 'data-icon': iconName }),
-      el('div', { class: 'connection-copy' }, [el('strong', { text: label }), el('span', { class: 'sub', text: detail })]),
+    connections.append(h('div', { class: 'connection-row' }, [
+      h('span', { class: 'connection-icon', 'data-icon': iconName }),
+      h('div', { class: 'connection-copy' }, [h('strong', { text: label }), h('span', { class: 'sub', text: detail })]),
       tag(enabled ? '已启用' : '未启用', enabled ? 'green' : 'yellow')
-    ]);
-    connections.append(row);
+    ]));
   });
   const recent = sessions.length ? table(['会话', '渠道', '类型', '最近活动', '消息数'], sessions.map(session => {
-    const row = el('tr');
+    const row = h('tr');
     row.append(td(session.target, 'mono'), td(session.channel), td(session.scene), td(fmt(session.updated_at)), td(session.messages));
     row.tabIndex = 0;
     row.setAttribute('role', 'button');
     row.setAttribute('aria-label', `打开会话 ${session.target}`);
-    const open = () => { selectedSession = session.key; go('chats'); };
+    const open = () => { state.session = session.key; go('chats'); };
     row.addEventListener('click', open);
     row.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') open(); });
     return row;
   })) : empty('暂无会话');
-  const traceList = logs.length ? el('div', { class: 'trace-list' }, logs.map(log => el('div', { class: 'trace' }, [el('span', { class: 'mono', text: fmt(log.timestamp) }), tag(log.kind), el('span', { text: log.detail })]))) : empty('暂无运行记录');
   content.append(
     heading('运行概览', '服务状态与最近活动'), metrics,
-    el('div', { class: 'workspace-grid' }, [
-      el('div', { class: 'overview-main' }, [section('最近会话', recent), section('运行记录', traceList)]),
-      el('aside', { class: 'overview-side' }, [section('接入状态', connections)])
+    h('div', { class: 'workspace-grid' }, [
+      h('div', { class: 'overview-main' }, [section('最近会话', recent), section('运行记录', traceList(logs, '暂无运行记录'))]),
+      h('aside', { class: 'overview-side' }, [section('接入状态', connections)])
     ])
   );
 }
 
 async function chats(content) {
   const sessions = await api('/sessions?limit=150');
-  const list = el('div', { class: 'session-list' });
+  const list = h('div', { class: 'session-list' });
   if (!sessions.length) list.append(empty('还没有聊天记录'));
   sessions.forEach(session => {
-    const item = button('', () => { selectedSession = session.key; render(); }, 'session-item');
+    const item = button('', () => { state.session = session.key; render(); }, 'session-item');
     item.removeAttribute('title');
     item.removeAttribute('aria-label');
-    item.replaceChildren(el('span', { class: 'session-target mono', text: session.target }), el('span', { class: 'sub', text: `${session.channel} · ${session.scene}` }), el('span', { class: 'sub', text: `${fmt(session.updated_at)} · ${session.messages} 条消息` }));
-    item.classList.toggle('active', selectedSession === session.key);
+    item.replaceChildren(
+      h('span', { class: 'session-target mono', text: session.target }),
+      h('span', { class: 'sub', text: `${session.channel} · ${session.scene}` }),
+      h('span', { class: 'sub', text: `${fmt(session.updated_at)} · ${session.messages} 条消息` })
+    );
+    item.classList.toggle('active', state.session === session.key);
     list.append(item);
   });
-  const detail = el('div', { class: 'session-detail' });
-  const selected = sessions.find(session => session.key === selectedSession);
+  const detail = h('div', { class: 'session-detail' });
+  const selected = sessions.find(session => session.key === state.session);
   if (selected) await renderSession(selected, detail);
   else detail.append(empty('选择一个会话'));
-  content.append(heading('聊天会话', '按渠道隔离的会话记录'), el('div', { class: 'session-layout' }, [list, detail]));
+  content.append(heading('聊天会话', '按渠道隔离的会话记录'), h('div', { class: 'session-layout' }, [list, detail]));
 }
 async function renderSession(session, detail) {
+  const key = encodeURIComponent(session.key);
   const [messages, personas, currentPersona] = await Promise.all([
-    api(`/sessions/${encodeURIComponent(session.key)}?limit=80`), api('/personas'),
-    api(`/sessions/${encodeURIComponent(session.key)}/persona`).catch(error => { if (error.status === 401) throw error; return { persona: '' }; })
+    api(`/sessions/${key}?limit=80`), api('/personas'),
+    api(`/sessions/${key}/persona`).catch(error => { if (error.status === 401) throw error; return { persona: '' }; })
   ]);
-  people = personas;
-  const controls = el('div', { class: 'row-actions' });
+  state.personas = personas;
+  const controls = h('div', { class: 'row-actions' });
   const personaSelect = select([['', '使用默认人格'], ...Object.keys(personas).map(name => [name, name])], currentPersona.persona || '');
   controls.append(
     personaSelect,
-    button('应用人格', () => api(`/sessions/${encodeURIComponent(session.key)}/persona`, { method: 'PUT', body: JSON.stringify({ persona: personaSelect.value || null }) }).then(() => showToast('已更新'))),
+    button('应用人格', () => api(`/sessions/${key}/persona`, { method: 'PUT', body: JSON.stringify({ persona: personaSelect.value || null }) }).then(() => showToast('已更新'))),
     button('停止当前回复', async () => {
-      const result = await api(`/sessions/${encodeURIComponent(session.key)}/interrupt`, { method: 'POST' });
+      const result = await api(`/sessions/${key}/interrupt`, { method: 'POST' });
       showToast(result.interrupted ? '已停止当前回复' : '当前会话没有正在生成的回复');
     }, 'danger'),
     button('清除会话', async () => {
       if (!confirm('清除该会话对话与记忆？')) return;
-      await api(`/sessions/${encodeURIComponent(session.key)}`, { method: 'DELETE' });
-      selectedSession = '';
+      await api(`/sessions/${key}`, { method: 'DELETE' });
+      state.session = '';
       await render();
     }, 'danger')
   );
-  const messagesBox = el('div', { class: 'chat-messages' });
+  const messagesBox = h('div', { class: 'chat-messages' });
   if (!messages.length) messagesBox.append(empty('暂无消息记录'));
   messages.forEach(message => {
     const assistant = message.role === 'assistant';
-    messagesBox.append(el('article', { class: `chat-message ${assistant ? 'assistant' : ''}`.trim() }, [
-      el('div', { class: 'message-meta' }, [el('strong', { text: assistant ? '大肥鱼' : message.sender }), el('time', { text: fmt(message.timestamp) })]),
-      el('div', { class: 'message-body', text: message.content })
+    messagesBox.append(h('article', { class: `chat-message ${assistant ? 'assistant' : ''}`.trim() }, [
+      h('div', { class: 'message-meta' }, [h('strong', { text: assistant ? '大肥鱼' : message.sender }), h('time', { text: fmt(message.timestamp) })]),
+      h('div', { class: 'message-body', text: message.content })
     ]));
   });
-  const interjectText = el('textarea', { placeholder: '向这个会话插入一条消息', 'aria-label': '插入消息内容' });
+  const interjectText = h('textarea', { placeholder: '向这个会话插入一条消息', 'aria-label': '插入消息内容' });
   const interject = button('插话并继续对话', async () => {
-    await api(`/sessions/${encodeURIComponent(session.key)}/interject`, { method: 'POST', body: JSON.stringify({ text: interjectText.value }) });
+    await api(`/sessions/${key}/interject`, { method: 'POST', body: JSON.stringify({ text: interjectText.value }) });
     interjectText.value = '';
     showToast('消息已加入队列');
   }, 'primary');
   detail.append(
     heading(`会话 · ${session.target}`, `${session.channel} · ${session.scene}`, [tag(`${session.messages} 条消息`, 'blue')]),
     section('会话设置', controls), section('对话记录', messagesBox),
-    section('插入消息', el('div', { class: 'editor' }, [interjectText, el('div', { class: 'form-footer' }, [interject])]))
+    section('插入消息', h('div', { class: 'editor' }, [interjectText, h('div', { class: 'form-footer' }, [interject])]))
   );
 }
 
 async function persona(content) {
-  people = await api('/personas');
+  const personas = await api('/personas');
   const settings = await api('/settings');
-  const personaNames = Object.keys(people);
-  const chooser = select(personaNames.map(name => [name, name]), settings.persona);
+  state.personas = personas;
+  const chooser = select(Object.keys(personas).map(name => [name, name]), settings.persona);
   content.append(heading('人格', '管理人格卡片，并为机器人选择默认人格'));
-  content.append(section('当前人格', el('div', { class: 'form' }, [field('默认人格', chooser), field('切换', button('设为默认', () => saveSettings({ persona: chooser.value }), 'primary'))])));
+  content.append(section('当前人格', h('div', { class: 'form' }, [
+    field('默认人格', chooser),
+    field('切换', button('设为默认', () => saveSettings({ persona: chooser.value }), 'primary'))
+  ])));
   const editorName = input(chooser.value, { id: 'personaName', maxlength: 50 });
-  const editor = el('textarea', { rows: 12, maxlength: 32000 });
-  editor.value = people[chooser.value] || '';
-  chooser.addEventListener('change', () => { editorName.value = chooser.value; editor.value = people[chooser.value] || ''; });
+  const editor = h('textarea', { rows: 12, maxlength: 32000 });
+  editor.value = personas[chooser.value] || '';
+  chooser.addEventListener('change', () => { editorName.value = chooser.value; editor.value = personas[chooser.value] || ''; });
   const save = button('保存人格', async () => {
     await api('/personas', { method: 'POST', body: JSON.stringify({ name: editorName.value, content: editor.value }) });
-    people = await api('/personas');
+    state.personas = await api('/personas');
     showToast('人格已保存');
     await render();
   }, 'primary');
-  content.append(section('人格卡片', el('div', { class: 'editor' }, [field('名称', editorName), field('内容', editor), el('div', { class: 'form-footer' }, [save])])));
+  content.append(section('人格卡片', h('div', { class: 'editor' }, [
+    field('名称', editorName), field('内容', editor), h('div', { class: 'form-footer' }, [save])
+  ])));
 }
 
 async function memory(content) {
   const [sessions, settings] = await Promise.all([api('/sessions?limit=150'), api('/settings')]);
   const scope = select([['*', '所有共享记忆'], ...sessions.map(session => [session.key, `${session.channel}/${session.scene} · ${session.target}`])], '*');
   const search = input('', { placeholder: '搜索主题和内容', 'aria-label': '搜索记忆' });
-  const results = el('div', { class: 'memory-list' });
-  const kind = select([['fact', '事实'], ['profile', '人物档案'], ['experience', '相处经验'], ['style', '说话方式']]);
+  const results = h('div', { class: 'memory-list' });
+  const kind = select(Object.entries(memoryKinds));
   const importance = input(2, { type: 'number', min: 0, max: 5 });
   const subject = input('', { maxlength: 100, placeholder: '人物 / 主题' });
-  const text = el('textarea', { maxlength: 2000, placeholder: '记忆内容' });
+  const text = h('textarea', { maxlength: 2000, placeholder: '记忆内容' });
   async function loadMemories() {
     const memories = await api(`/memories?session=${encodeURIComponent(scope.value)}&q=${encodeURIComponent(search.value)}&limit=200`);
     results.replaceChildren();
     if (!memories.length) results.append(empty('暂无匹配记忆'));
-    memories.forEach(memory => {
-      const copy = el('div', {}, [
-        el('strong', { text: `${memory.subject} · ${({ fact: '事实', profile: '人物档案', experience: '相处经验', style: '说话方式' })[memory.kind] || '事实'} · 重要度 ${memory.importance}` }),
-        el('p', { text: memory.text }), el('div', { class: 'memory-meta sub', text: fmt(memory.updated_at) })
+    memories.forEach(item => {
+      const copy = h('div', {}, [
+        h('strong', { text: `${item.subject} · ${memoryKinds[item.kind] || '事实'} · 重要度 ${item.importance}` }),
+        h('p', { text: item.text }), h('div', { class: 'memory-meta sub', text: fmt(item.updated_at) })
       ]);
-      const actions = el('div', { class: 'row-actions' });
+      const actions = h('div', { class: 'row-actions' });
       actions.append(button('编辑', async () => {
-        const nextSubject = prompt('主题', memory.subject);
+        const nextSubject = prompt('主题', item.subject);
         if (nextSubject === null) return;
-        const nextText = prompt('记忆内容', memory.text);
+        const nextText = prompt('记忆内容', item.text);
         if (nextText === null) return;
-        const nextKind = prompt('类型：fact / profile / experience / style', memory.kind);
+        const nextKind = prompt('类型：fact / profile / experience / style', item.kind);
         if (nextKind === null) return;
-        const nextImportance = Number(prompt('重要度 0-5', memory.importance));
-        await api(`/memories/${memory.id}`, { method: 'PUT', body: JSON.stringify({ session: memory.session, kind: nextKind, subject: nextSubject, text: nextText, importance: nextImportance }) });
+        const nextImportance = Number(prompt('重要度 0-5', item.importance));
+        await api(`/memories/${item.id}`, { method: 'PUT', body: JSON.stringify({ session: item.session, kind: nextKind, subject: nextSubject, text: nextText, importance: nextImportance }) });
         await loadMemories();
       }), button('删除', async () => {
         if (!confirm('删除这条记忆？')) return;
-        await api(`/memories/${memory.id}`, { method: 'DELETE' });
+        await api(`/memories/${item.id}`, { method: 'DELETE' });
         await loadMemories();
       }, 'danger'));
-      results.append(el('article', { class: 'memory' }, [copy, actions]));
+      results.append(h('article', { class: 'memory' }, [copy, actions]));
     });
   }
   scope.addEventListener('change', guarded(loadMemories));
@@ -437,7 +490,13 @@ async function memory(content) {
     const raw = JSON.parse(await file.files[0].text());
     const items = Array.isArray(raw) ? raw : raw.memories;
     if (!Array.isArray(items)) throw new Error('JSON 须为数组或包含 memories 数组');
-    const normalized = items.map(item => ({ session: item.session || scope.value, kind: ['fact', 'profile', 'experience', 'style'].includes(item.kind) ? item.kind : 'fact', subject: item.subject || item.name || '未分类', text: item.text || item.content || '', importance: Number(item.importance ?? 2) }));
+    const normalized = items.map(item => ({
+      session: item.session || scope.value,
+      kind: Object.keys(memoryKinds).includes(item.kind) ? item.kind : 'fact',
+      subject: item.subject || item.name || '未分类',
+      text: item.text || item.content || '',
+      importance: Number(item.importance ?? 2)
+    }));
     const result = await api('/memories/import', { method: 'POST', body: JSON.stringify(normalized) });
     await loadMemories();
     showToast(`已导入 ${result.imported} 条记忆`);
@@ -445,21 +504,30 @@ async function memory(content) {
   const exportButton = button('导出 JSON', async () => {
     const memories = await api(`/memories?session=${encodeURIComponent(scope.value)}&limit=500`);
     const url = URL.createObjectURL(new Blob([JSON.stringify({ memories }, null, 2)], { type: 'application/json' }));
-    el('a', { href: url, download: 'dfybot-memories.json' }).click();
+    h('a', { href: url, download: 'dfybot-memories.json' }).click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   });
-  const tools = el('div', { class: 'row-actions memory-tools' }, [search, button('搜索', loadMemories), exportButton, file, importButton]);
-  const addForm = el('div', { class: 'form' }, [field('记忆范围', scope), field('分类', kind), field('主题', subject), field('内容', text, 'wide'), field('重要度 0-5', importance), el('div', { class: 'form-footer' }, [add])]);
-  content.append(heading('长期记忆', '事实、人物档案、相处经验与说话方式', [autoMemory[0], saveMemorySettings]), section('添加记忆', addForm), section('检索与迁移', tools), section('记忆库', results));
+  const tools = h('div', { class: 'row-actions memory-tools' }, [search, button('搜索', loadMemories), exportButton, file, importButton]);
+  const addForm = h('div', { class: 'form' }, [
+    field('记忆范围', scope), field('分类', kind), field('主题', subject), field('内容', text, 'wide'),
+    field('重要度 0-5', importance), h('div', { class: 'form-footer' }, [add])
+  ]);
+  content.append(
+    heading('长期记忆', '事实、人物档案、相处经验与说话方式', [autoMemory[0], saveMemorySettings]),
+    section('添加记忆', addForm), section('检索与迁移', tools), section('记忆库', results)
+  );
   await loadMemories();
 }
 
 async function stickers(content) {
   const stickers = await api('/stickers?limit=100');
   const rows = stickers.map(sticker => {
-    const row = el('tr');
-    row.append(el('td', {}, [el('img', { src: sticker.url, alt: sticker.name, class: 'sticker-preview' })]), td(sticker.name), td(sticker.tags), td(sticker.uses));
-    const actions = el('td', { class: 'row-actions' });
+    const row = h('tr');
+    row.append(
+      h('td', {}, [h('img', { src: sticker.url, alt: sticker.name, class: 'sticker-preview' })]),
+      td(sticker.name), td(sticker.tags), td(sticker.uses)
+    );
+    const actions = h('td', { class: 'row-actions' });
     actions.append(button('编辑', async () => {
       const name = prompt('表情名称', sticker.name);
       if (name === null) return;
@@ -481,14 +549,17 @@ async function stickers(content) {
 async function voice(content) {
   const settings = await api('/settings');
   const replies = toggle('自动使用语音回复', settings.voice_replies);
-  const form = el('div', { class: 'form' }, [
+  const form = h('div', { class: 'form' }, [
     field('语音识别模型', input(settings.asr_model, { readOnly: true })), field('语音合成模型', input(settings.tts_model, { readOnly: true })),
     field('合成音色', input(settings.tts_voice, { readOnly: true })), replies[0],
-    field('语音状态', tag(data.voice_enabled ? '已配置' : '服务未启用', data.voice_enabled ? 'green' : 'yellow')),
-    el('div', { class: 'form-footer' }, [button('保存', () => saveSettings({ voice_replies: replies[1].checked }), 'primary')])
+    field('语音状态', tag(state.data.voice_enabled ? '已配置' : '服务未启用', state.data.voice_enabled ? 'green' : 'yellow')),
+    h('div', { class: 'form-footer' }, [button('保存', () => saveSettings({ voice_replies: replies[1].checked }), 'primary')])
   ]);
-  const note = el('div', { class: 'notice' }, [el('span', { class: 'notice-icon', 'data-icon': 'circle-help' }), el('span', { class: 'sub', text: 'ASR 与 TTS 使用兼容 OpenAI 的语音接口。服务 URL、密钥、音频大小上限及 OneBot 音频编码器由服务器配置文件设置。官方机器人语音能力受平台消息接口限制。' })]);
-  content.append(heading('语音', '接收语音后转文字理解，并按设置合成语音回复'), section('语音策略', form), section('配置说明', note));
+  content.append(
+    heading('语音', '接收语音后转文字理解，并按设置合成语音回复'),
+    section('语音策略', form),
+    section('配置说明', notice('circle-help', 'ASR 与 TTS 使用兼容 OpenAI 的语音接口。服务 URL、密钥、音频大小上限及 OneBot 音频编码器由服务器配置文件设置。官方机器人语音能力受平台消息接口限制。'))
+  );
 }
 
 async function proactive(content) {
@@ -500,31 +571,31 @@ async function proactive(content) {
   const interval = input(settings.proactive_interval_minutes, { type: 'number', min: 5, max: 1440 });
   const timezone = input(settings.utc_offset_hours, { type: 'number', min: -12, max: 14 });
   const nightHour = input(settings.night_message_hour, { type: 'number', min: 0, max: 23 });
-  const goals = el('textarea', { rows: 5, maxlength: 2400 });
+  const goals = h('textarea', { rows: 5, maxlength: 2400 });
   goals.value = settings.proactive_goals.join('\n');
-  const allowlist = el('div', { class: 'editor' });
+  const allowlist = h('div', { class: 'editor' });
   const checks = [];
   sessions.forEach(session => {
     const row = toggle(`${session.channel}/${session.scene} · ${session.target}`, settings.proactive_sessions.includes(session.key));
-    checks.push([row[0], row[1], session.key]);
+    checks.push([row[1], session.key]);
     allowlist.append(row[0]);
   });
   if (!sessions.length) allowlist.append(empty('暂无主人私聊会话'));
-  const schedule = el('div', { class: 'form' }, [
+  const schedule = h('div', { class: 'form' }, [
     field('醒来时间 0-23', awakeStart), field('休息时间 0-24', awakeEnd), field('最短间隔（分钟）', interval),
     field('时区 UTC 偏移', timezone), night[0], field('晚安时段（本地时间）', nightHour)
   ]);
   const save = button('保存主动搭话设置', () => saveSettings({
     proactive: enabled[1].checked, awake_start: Number(awakeStart.value), awake_end: Number(awakeEnd.value),
     proactive_interval_minutes: Number(interval.value), utc_offset_hours: Number(timezone.value),
-    proactive_sessions: checks.filter(([, control]) => control.checked).map(([, , key]) => key),
+    proactive_sessions: checks.filter(([control]) => control.checked).map(([, key]) => key),
     proactive_goals: goals.value.split('\n').map(line => line.trim()).filter(Boolean),
     night_message: night[1].checked, night_message_hour: Number(nightHour.value)
   }), 'primary');
   content.append(
     heading('主动搭话', '仅面向白名单中的主人私聊；群聊和其他用户不会收到主动消息'),
     section('总开关', enabled[0]), section('作息与晚安', schedule), section('搭话目标', field('每行一个目标（最多 12 条）', goals)),
-    section('主人私聊白名单', allowlist), el('div', { class: 'form-footer page-actions' }, [save])
+    section('主人私聊白名单', allowlist), h('div', { class: 'form-footer page-actions' }, [save])
   );
 }
 
@@ -534,20 +605,23 @@ async function permissions(content) {
   const voice = toggle('主人私聊中允许语音回复', settings.voice_replies);
   const proactiveEnabled = toggle('允许主动搭话', settings.proactive);
   const dryRun = toggle('试运行（不实际发送）', settings.dry_run);
-  const form = el('div', { class: 'form' }, [
+  const form = h('div', { class: 'form' }, [
     field('群聊响应策略', mode), voice[0], proactiveEnabled[0], dryRun[0], field('当前配对的主人', tag('由服务器配置文件管理', 'blue')),
-    el('div', { class: 'form-footer' }, [button('保存权限策略', () => saveSettings({ group_mode: mode.value, voice_replies: voice[1].checked, proactive: proactiveEnabled[1].checked, dry_run: dryRun[1].checked }), 'primary')])
+    h('div', { class: 'form-footer' }, [button('保存权限策略', () => saveSettings({ group_mode: mode.value, voice_replies: voice[1].checked, proactive: proactiveEnabled[1].checked, dry_run: dryRun[1].checked }), 'primary')])
   ]);
   const channels = table(['渠道', '场景', '可用能力'], [['OneBot', '私聊 / 群聊', '按服务器配置'], ['QQ 官方机器人', '私聊 / 群聊 / 频道', '受开放平台场景及审核权限限制']]);
-  const note = el('div', { class: 'notice' }, [el('span', { class: 'notice-icon', 'data-icon': 'shield-check' }), el('span', { class: 'sub', text: '管理接口需要 Bearer 管理令牌。模型及 QQ 机器人密钥只从服务端环境变量读取。群聊上下文、人物记忆和会话历史严格按渠道与会话隔离。' })]);
-  content.append(heading('权限与安全', '群聊默认仅在被提及时回复。敏感操作需要主人私聊授权。'), section('会话权限', form), section('渠道权限', channels), section('安全设置', note));
+  content.append(
+    heading('权限与安全', '群聊默认仅在被提及时回复。敏感操作需要主人私聊授权。'),
+    section('会话权限', form), section('渠道权限', channels),
+    section('安全设置', notice('shield-check', '管理接口需要 Bearer 管理令牌。模型及 QQ 机器人密钥只从服务端环境变量读取。群聊上下文、人物记忆和会话历史严格按渠道与会话隔离。'))
+  );
 }
 
 async function system(content) {
   const backup = button('导出数据库备份', async () => {
     const blob = await api('/backup');
     const url = URL.createObjectURL(blob);
-    el('a', { href: url, download: 'dfybot-backup.sqlite' }).click();
+    h('a', { href: url, download: 'dfybot-backup.sqlite' }).click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   });
   const file = input('', { type: 'file', accept: '.sqlite,.db,application/vnd.sqlite3' });
@@ -559,12 +633,18 @@ async function system(content) {
     await refresh();
   }, 'danger');
   const maintenance = button('清理过期数据', async () => { await api('/maintenance', { method: 'POST' }); showToast('清理完成'); });
-  const tools = el('div', { class: 'row-actions system-tools' }, [backup, file, restore, maintenance]);
+  const tools = h('div', { class: 'row-actions system-tools' }, [backup, file, restore, maintenance]);
   const logs = await api('/traces?limit=200');
-  const traceList = logs.length ? el('div', { class: 'trace-list' }, logs.map(log => el('div', { class: 'trace' }, [el('span', { class: 'mono', text: fmt(log.timestamp) }), tag(log.kind), el('span', { text: log.detail })]))) : empty('暂无运行日志');
-  const channels = [data.onebot_enabled ? 'OneBot' : '', data.official_enabled ? 'QQ 官方 Bot' : ''].filter(Boolean).join('、') || '未启用';
-  content.append(heading('系统', '服务运行、数据维护与备份'), section('数据管理', tools), section('服务信息', table(['项目', '值'], [['渠道', channels], ['处理线程', data.workers], ['队列上限', data.queue_capacity], ['管理界面', '仅本机或反向代理']])), section('运行日志', traceList));
+  const channels = [state.data.onebot_enabled ? 'OneBot' : '', state.data.official_enabled ? 'QQ 官方 Bot' : ''].filter(Boolean).join('、') || '未启用';
+  content.append(
+    heading('系统', '服务运行、数据维护与备份'),
+    section('数据管理', tools),
+    section('服务信息', table(['项目', '值'], [['渠道', channels], ['处理线程', state.data.workers], ['队列上限', state.data.queue_capacity], ['管理界面', '仅本机或反向代理']])),
+    section('运行日志', traceList(logs, '暂无运行日志'))
+  );
 }
+
+const views = { overview, chats, persona, memory, stickers, voice, proactive, permissions, system };
 
 function wireShell() {
   $('#nav')?.addEventListener('click', event => {
@@ -574,28 +654,30 @@ function wireShell() {
   $('#menu')?.addEventListener('click', () => setNavOpen(!document.body.classList.contains('nav-open')));
   $('#navBackdrop')?.addEventListener('click', () => setNavOpen(false));
   document.addEventListener('keydown', event => { if (event.key === 'Escape') setNavOpen(false); });
-  $('#toggle')?.addEventListener('click', guarded(() => saveSettings({ enabled: !data.enabled })));
+  $('#toggle')?.addEventListener('click', guarded(() => saveSettings({ enabled: !state.data.enabled })));
   $('#dry')?.addEventListener('click', guarded(async () => { const settings = await api('/settings'); await saveSettings({ dry_run: !settings.dry_run }); }));
   $('#refresh')?.addEventListener('click', guarded(() => refresh()));
+  $('#theme')?.addEventListener('click', toggleTheme);
   $('#logout')?.addEventListener('click', () => {
-    token = '';
+    state.token = '';
     sessionStorage.removeItem('aurabot-token');
     showLogin('');
   });
   $('#loginForm')?.addEventListener('submit', guarded(async event => {
     event.preventDefault();
-    token = $('#token')?.value || '';
-    sessionStorage.setItem('aurabot-token', token);
+    state.token = $('#token')?.value || '';
+    sessionStorage.setItem('aurabot-token', state.token);
     await api('/status');
     $('#login')?.classList.add('hidden');
     $('#loginError').textContent = '';
     await refresh();
   }));
-  document.querySelectorAll('[data-icon]').forEach(node => hydrateIcons(node.parentElement || document));
-  if (token) $('#login')?.classList.add('hidden');
+  applyTheme(document.documentElement.dataset.theme === 'light' ? 'light' : 'dark');
+  hydrateIcons(document);
+  if (state.token) $('#login')?.classList.add('hidden');
   else showLogin('');
   refresh({ quiet: true });
-  setInterval(() => { if (token) refresh({ quiet: true, preserveEditor: true }); }, 30000);
+  setInterval(() => { if (state.token) refresh({ quiet: true, preserveEditor: true }); }, 30000);
 }
 
 wireShell();

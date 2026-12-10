@@ -1,17 +1,27 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light">
-  <meta name="theme-color" content="#f5f7f5">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#070b14" id="themeColor">
   <title>dfyBOT 管理面板</title>
+  <script>
+    try {
+      var saved = localStorage.getItem('dfybot-theme');
+      if (saved === 'light' || saved === 'dark') document.documentElement.dataset.theme = saved;
+    } catch (error) {}
+  </script>
   <link rel="stylesheet" href="/panel.css">
 </head>
 <body>
+  <div class="backdrop" aria-hidden="true"></div>
   <div class="layout">
     <aside class="sidebar" id="sidebar" aria-label="主导航">
-      <div class="brand"><span class="mark" data-icon="bot" aria-hidden="true"></span><span>dfyBOT</span></div>
+      <div class="brand">
+        <span class="mark" data-icon="bot" aria-hidden="true"></span>
+        <span class="brand-copy"><strong>dfyBOT</strong><small>CONTROL PANEL</small></span>
+      </div>
       <nav class="nav" id="nav" aria-label="功能导航">
         <button class="active" data-page="overview"><i data-icon="layout-dashboard"></i><span>概览</span></button>
         <button data-page="chats"><i data-icon="messages-square"></i><span>会话</span></button>
@@ -36,6 +46,7 @@
           <span class="last-sync" id="lastSync"></span>
         </div>
         <div class="row-actions">
+          <button class="icon" id="theme" type="button" title="切换主题" aria-label="切换主题"><i data-icon="sun"></i></button>
           <button id="dry" type="button" title="试运行只记日志，不发送消息"><i data-icon="flask-conical"></i><span class="button-label">试运行</span></button>
           <button id="toggle" class="primary" type="button"><i data-icon="play"></i><span class="button-label">启动</span></button>
           <button class="icon mobile" id="logout" type="button" title="退出登录" aria-label="退出登录"><i data-icon="log-out"></i></button>
