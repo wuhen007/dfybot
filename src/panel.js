@@ -384,7 +384,7 @@ async function renderSession(session, detail) {
       showToast(result.interrupted ? '已停止当前回复' : '当前会话没有正在生成的回复');
     }, 'danger'),
     button('清除会话', async () => {
-      if (!confirm('清除该会话对话与记忆？')) return;
+      if (!confirm('清除该会话的对话和个人记忆？作为来源的共享记忆可能保留，但会删除指向此会话的来源引用。')) return;
       await api(`/sessions/${key}`, { method: 'DELETE' });
       state.session = '';
       await render();
@@ -439,7 +439,7 @@ async function persona(content) {
 
 async function memory(content) {
   const [sessions, settings] = await Promise.all([api('/sessions?limit=150'), api('/settings')]);
-  const scope = select([['*', '所有共享记忆'], ...sessions.map(session => [session.key, `${session.channel}/${session.scene} · ${session.target}`])], '*');
+  const scope = select([['*', '所有记忆'], ...sessions.map(session => [session.key, `${session.channel}/${session.scene} · ${session.target}`])], '*');
   const search = input('', { placeholder: '搜索主题和内容', 'aria-label': '搜索记忆' });
   const results = h('div', { class: 'memory-list' });
   const kind = select(Object.entries(memoryKinds));
@@ -451,11 +451,38 @@ async function memory(content) {
     results.replaceChildren();
     if (!memories.length) results.append(empty('暂无匹配记忆'));
     memories.forEach(item => {
+      const sources = h('div', { class: 'memory-sources hidden' });
+      let sourcesLoaded = false;
+      const sourceButton = button(`来源 ${item.source_count || 0}`, async () => {
+        if (!sources.classList.contains('hidden')) {
+          sources.classList.add('hidden');
+          return;
+        }
+        if (!sourcesLoaded) {
+          const rows = await api(`/memories/${item.id}/sources?session=${encodeURIComponent(scope.value)}`);
+          sources.replaceChildren();
+          if (!rows.length) sources.append(h('span', { class: 'sub', text: '暂无来源记录' }));
+          rows.forEach(source => {
+            sources.append(h('div', { class: 'memory-source' }, [
+              h('div', { class: 'memory-meta sub mono', text: `${source.source_session} · ${source.role} · ${fmt(source.created_at)}` }),
+              source.original_present
+                ? h('p', { text: source.preview || '' })
+                : h('p', { class: 'sub', text: '原消息已清理' }),
+              source.stale ? tag('记忆内容已变化', 'yellow') : null
+            ]));
+          });
+          sourcesLoaded = true;
+        }
+        sources.classList.remove('hidden');
+      });
+      sourceButton.disabled = !(item.source_count > 0);
       const copy = h('div', {}, [
         h('strong', { text: `${item.subject} · ${memoryKinds[item.kind] || '事实'} · 重要度 ${item.importance}` }),
-        h('p', { text: item.text }), h('div', { class: 'memory-meta sub', text: fmt(item.updated_at) })
+        h('p', { text: item.text }), h('div', { class: 'memory-meta sub', text: `${fmt(item.updated_at)} · 来源 ${item.source_count || 0}` }),
+        sources
       ]);
       const actions = h('div', { class: 'row-actions' });
+      actions.append(sourceButton);
       actions.append(button('编辑', async () => {
         const nextSubject = prompt('主题', item.subject);
         if (nextSubject === null) return;
@@ -477,13 +504,19 @@ async function memory(content) {
   scope.addEventListener('change', guarded(loadMemories));
   search.addEventListener('keydown', event => { if (event.key === 'Enter') guarded(loadMemories)(event); });
   const autoMemory = toggle('私聊自动整理记忆', settings.auto_memory);
+  const extractEvery = input(settings.memory_extract_every, { type: 'number', min: 1, max: 20 });
+  const memoryRecall = input(settings.memory_recall, { type: 'number', min: 0, max: 20 });
   const add = button('添加记忆', async () => {
     await api('/memories', { method: 'POST', body: JSON.stringify({ session: scope.value, kind: kind.value, subject: subject.value, text: text.value, importance: Number(importance.value) }) });
     text.value = '';
     await loadMemories();
     showToast('记忆已添加');
   }, 'primary');
-  const saveMemorySettings = button('保存记忆设置', () => saveSettings({ auto_memory: autoMemory[1].checked }));
+  const saveMemorySettings = button('保存记忆设置', () => saveSettings({
+    auto_memory: autoMemory[1].checked,
+    memory_extract_every: Number(extractEvery.value),
+    memory_recall: Number(memoryRecall.value)
+  }), 'primary');
   const file = input('', { type: 'file', accept: 'application/json,.json' });
   const importButton = button('导入 JSON', async () => {
     if (!file.files?.[0]) { showToast('先选择记忆 JSON 文件'); return; }
@@ -512,8 +545,16 @@ async function memory(content) {
     field('记忆范围', scope), field('分类', kind), field('主题', subject), field('内容', text, 'wide'),
     field('重要度 0-5', importance), h('div', { class: 'form-footer' }, [add])
   ]);
+  const memorySettings = h('div', { class: 'form' }, [
+    autoMemory[0],
+    field('每轮次整理频率（1-20）', extractEvery),
+    field('自动注入上限（0-20）', memoryRecall),
+    h('div', { class: 'form-footer' }, [saveMemorySettings])
+  ]);
   content.append(
-    heading('长期记忆', '事实、人物档案、相处经验与说话方式', [autoMemory[0], saveMemorySettings]),
+    heading('长期记忆', '事实、人物档案、相处经验与说话方式'),
+    section('自动整理与召回设置', memorySettings),
+    section('来源与隐私', notice('circle-help', '来源只保存消息引用，不复制聊天原文。原消息存在时点击来源可查看最多 300 个字符；清理会话会移除来源引用，共享记忆本体可能保留。memory_recall 设为 0 时关闭自动注入，模型仍可通过 search_memory 查询。')),
     section('添加记忆', addForm), section('检索与迁移', tools), section('记忆库', results)
   );
   await loadMemories();

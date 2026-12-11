@@ -63,6 +63,30 @@ $env:AURABOT_MODEL_KEY = "你的模型 API Key"
 
 面板不修改服务端配置。模型、渠道、语音服务的地址与密钥，以及主人列表、会话白名单、记忆写入权限，都只能改 `config.toml` 或环境变量。
 
+## 长期记忆行为
+
+自动整理在私聊生成的回复保存后进行，并且按完整的“用户消息 + 机器人回复”轮次计数。默认累计 4 轮后整理；面板中的 `memory_extract_every` 可设置为 1–20。群聊消息和主动搭话消息不会触发自动整理。
+
+`chat.memory_permission` 同时控制自动整理和显式记忆写入：
+
+| 设置 | 行为 |
+| --- | --- |
+| `off` | 关闭后台自动整理和显式记忆写入 |
+| `owner_private` | 只整理主人私聊，并写入共享 `*` 范围；能否读取仍受主人的私聊范围限制 |
+| `everyone` | 私聊自动整理到对应的精确会话范围 |
+
+记忆搜索使用 SQLite FTS5 词法索引，中文采用相邻双字分词并按 BM25 排序。`chat.memory_recall = 0` 会关闭自动注入提示词，但模型仍可调用显式的 `search_memory` 工具，最多返回 10 条结果。自动注入最多包含 6 条记忆，且不会把来源消息原文放进提示词。
+
+可选的语义检索由 `config.toml` 中的 `[retrieval]` 控制；`retrieval.enabled` 默认为 `false`，因此旧配置仍使用词法 FTS。启用后，每条记忆的 `subject` 和 `text` 会生成 embedding，对应向量保存在 SQLite 中。当前问题只在本次检索请求中生成 embedding，不会持久化；候选进入重排前仍先按现有会话和共享记忆可见性规则过滤。
+
+默认服务指向 SiliconFlow，embedding 模型为 `BAAI/bge-m3`，`retrieval.embedding.dimensions = 1024`（允许范围为 1 到 4096），其值必须与 embedding 服务实际返回的向量维度一致。目前只有 SiliconFlow 的 `Qwen/Qwen3-*` 模型请求会发送 `dimensions` 参数；其他服务和模型必须按其输出维度配置。默认重排模型为 `BAAI/bge-reranker-v2-m3`；SiliconFlow 当前将其列为免费，但这不代表长期额度或 SLA 承诺。`AURABOT_RETRIEVAL_KEY` 是两个服务共用的默认 API Key 环境变量，可通过 `retrieval.embedding.api_key_env` 或 `retrieval.reranker.api_key_env` 分别覆盖。自定义地址和模型使用 `retrieval.embedding.base_url`、`retrieval.embedding.model`、`retrieval.reranker.base_url` 和 `retrieval.reranker.model`。
+
+自动记忆注入和显式 `search_memory` 调用都会等待语义重排，超时配置范围为 1–3 秒，硬上限为 3 秒。重排失败时保留 RRF 混合排序；查询 embedding 失败或没有有效的已存向量候选时，使用现有 SQLite FTS5/BM25 结果。后台任务会在 embedding 模型、端点或维度改变后重新生成向量。记忆容量最高可配置为 100,000 条；在该规模下向量查询会执行精确扫描，这是已知的延迟边界。
+
+来源保存的是引用，而不是复制聊天记录：服务只保存产生来源的会话、消息 ID、角色、时间和内容哈希。原消息仍存在时，管理面板可以按需请求最多 300 个字符的动态预览；原消息清理后只保留这些元数据。忘记某个会话会删除该会话的来源引用，但如果共享记忆还有其他来源，记忆本身仍会保留。
+
+首期不包含群聊问答学习和群主审核、独立知识库或模型供应商设置；这些功能留到后续阶段。
+
 ## 接入渠道
 
 ### OneBot v11

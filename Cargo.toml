@@ -30,7 +30,7 @@ futures-util = "0.3"
 hex = "0.4"
 png = { version = "0.18", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "stream"] }
-rusqlite = { version = "0.32", features = ["bundled", "backup", "serialize"] }
+rusqlite = { version = "0.32", features = ["bundled", "backup", "serialize", "hooks"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

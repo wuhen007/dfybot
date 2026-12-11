@@ -1,7 +1,8 @@
 use crate::{
     config::Config,
     model::{ModelClient, ToolCall},
-    store::{MemoryKind, ProactiveAction, Settings, Store},
+    retrieval::RetrievalClient,
+    store::{MemoryEmbedding, MemoryKind, ProactiveAction, Settings, Store},
     types::{Channel, Event, Scene, now, truncate},
     voice::VoiceClient,
 };
@@ -12,7 +13,7 @@ use sha2::Digest;
 use std::{
     collections::{HashMap, VecDeque},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     sync::{Mutex, Semaphore, mpsc},
@@ -25,6 +26,7 @@ pub struct Engine {
     cfg: Arc<Config>,
     store: Store,
     model: ModelClient,
+    retrieval: Arc<RetrievalClient>,
     voice: VoiceClient,
     client: Client,
     permit: Arc<Semaphore>,
@@ -54,6 +56,7 @@ impl Engine {
             auto_memory: cfg.chat.auto_memory,
             memory_limit: cfg.chat.memory_limit,
             memory_recall: cfg.chat.memory_recall,
+            memory_extract_every: 4,
             cooldown_secs: cfg.chat.cooldown_secs,
         });
         Ok(Self {
@@ -61,6 +64,7 @@ impl Engine {
             cfg,
             store,
             model: ModelClient::new()?,
+            retrieval: Arc::new(RetrievalClient::new()?),
             voice: VoiceClient::new()?,
             client: Client::builder()
                 .timeout(Duration::from_secs(20))
@@ -129,6 +133,12 @@ impl Engine {
         if slot.is_some() {
             return;
         }
+        if self.cfg.retrieval.enabled {
+            let engine = self.clone();
+            tokio::spawn(async move {
+                engine.embedding_backfill_loop().await;
+            });
+        }
         let mut senders = Vec::new();
         for _ in 0..self.cfg.server.workers {
             let (tx, rx) = mpsc::channel(self.cfg.server.queue_capacity / self.cfg.server.workers);
@@ -137,6 +147,73 @@ impl Engine {
             tokio::spawn(worker_loop(e, rx));
         }
         *slot = Some(senders);
+    }
+
+    async fn embedding_backfill_loop(&self) {
+        let fingerprint = crate::retrieval::model_fingerprint(&self.cfg.retrieval.embedding);
+        let dimensions = self.cfg.retrieval.embedding.dimensions;
+        let batch_size = bounded_embedding_batch_size(self.cfg.retrieval.embedding_batch_size);
+        loop {
+            let store = self.store.clone();
+            let fingerprint_for_query = fingerprint.clone();
+            let pending = match tokio::task::spawn_blocking(move || {
+                store.pending_embeddings(&fingerprint_for_query, dimensions, batch_size)
+            })
+            .await
+            {
+                Ok(Ok(items)) => items,
+                Err(_) => {
+                    sleep(Duration::from_secs(30)).await;
+                    continue;
+                }
+                Ok(Err(_)) => {
+                    sleep(Duration::from_secs(30)).await;
+                    continue;
+                }
+            };
+            if pending.is_empty() {
+                sleep(Duration::from_secs(5)).await;
+                continue;
+            }
+            if self
+                .embed_pending_batch(&pending, &fingerprint)
+                .await
+                .is_err()
+            {
+                sleep(Duration::from_secs(30)).await;
+            }
+        }
+    }
+
+    async fn embed_pending_batch(
+        &self,
+        pending: &[MemoryEmbedding],
+        fingerprint: &str,
+    ) -> Result<()> {
+        let texts = pending
+            .iter()
+            .map(|item| format!("{}\n{}", item.subject, item.text))
+            .collect::<Vec<_>>();
+        // No Store/SQLite lock is held while the provider request is in flight.
+        let vectors = self
+            .retrieval
+            .embed_texts(&self.cfg.retrieval.embedding, &texts)
+            .await?;
+        if vectors.len() != pending.len() {
+            bail!("embedding batch returned an unexpected item count");
+        }
+        let store = self.store.clone();
+        let items = pending.to_vec();
+        let dimensions = self.cfg.retrieval.embedding.dimensions;
+        let fingerprint = fingerprint.to_owned();
+        tokio::task::spawn_blocking(move || {
+            for (item, vector) in items.iter().zip(vectors) {
+                store.save_embedding(item, &fingerprint, dimensions, &vector)?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
     }
     pub async fn submit(&self, e: Event) -> Result<()> {
         let token = self.access(&e)?;
@@ -229,7 +306,7 @@ impl Engine {
         let _ = mode;
         if !self.cfg.chat.owners.is_empty() && owner && e.is_private() {
             if e.text.starts_with("/remember ") {
-                if Store::permission_allowed(self.cfg.chat.memory_permission, owner, true) {
+                if self.cfg.chat.memory_permission != crate::config::Permission::Off {
                     self.store.add_memory(
                         "*",
                         &e.sender,
@@ -281,8 +358,11 @@ impl Engine {
             }
             if e.text == "/forget" {
                 self.store.forget_session(&e.session())?;
-                self.send_text(&e, "已清除当前会话的记忆和对话记录。")
-                    .await?;
+                self.send_text(
+                    &e,
+                    "已清除当前会话的对话记录、个人记忆和来源引用；共享记忆本身会保留。",
+                )
+                .await?;
                 return Ok(());
             }
         }
@@ -303,9 +383,13 @@ impl Engine {
             return Ok(());
         }
         let _p = self.permit.clone().acquire_owned().await?;
+        let reply_timeout = bounded_reply_timeout(self.cfg.model.timeout_secs);
+        let reply_deadline = Instant::now() + reply_timeout;
+        let retrieval_deadline =
+            Instant::now() + Duration::from_secs(RETRIEVAL_BUDGET_SECS * MAX_RETRIEVAL_ATTEMPTS);
         let reply = tokio::time::timeout(
-            Duration::from_secs(self.cfg.model.timeout_secs + 5),
-            self.generate_reply(&e, &settings),
+            reply_timeout,
+            self.generate_reply(&e, &settings, reply_deadline, retrieval_deadline),
         )
         .await
         .map_err(|_| anyhow::anyhow!("model response timed out"))??;
@@ -314,62 +398,41 @@ impl Engine {
         if reply.trim().is_empty() {
             return Ok(());
         };
-        if e.proactive {
-            self.store
-                .record_proactive(&e, &reply, settings.context_messages)?;
+        let retained = if settings.auto_memory {
+            settings
+                .context_messages
+                .max(settings.memory_extract_every)
+                .min(100)
         } else {
-            self.store
-                .record(&e, &e.text, &reply, settings.context_messages)?;
+            settings.context_messages
+        };
+        if e.proactive {
+            self.store.record_proactive_with_retention(
+                &e,
+                &reply,
+                settings.context_messages,
+                retained,
+            )?;
+        } else {
+            self.store.record_with_retention(
+                &e,
+                &e.text,
+                &reply,
+                settings.context_messages,
+                retained,
+            )?;
         }
         self.store.trace(&e.session(), "reply", &reply);
-        if settings.auto_memory && e.is_private() && !e.proactive {
+        if settings.auto_memory
+            && auto_memory_scope(self.cfg.chat.memory_permission, owner, &e).is_some()
+        {
             let engine = self.clone();
             let event = e.clone();
-            if let Ok(permit) = self.permit.clone().try_acquire_owned() {
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    match engine
-                        .model
-                        .extract_memories(&engine.cfg, &engine.store, &event)
-                        .await
-                    {
-                        Ok(mut memories) if !memories.is_empty() => {
-                            let owner = engine.cfg.chat.owners.iter().any(|id| id == &event.sender);
-                            if owner {
-                                for memory in &mut memories {
-                                    memory.session = "*".into();
-                                }
-                            }
-                            let count = memories.len();
-                            if let Err(err) = engine
-                                .store
-                                .add_memories(&memories, engine.cfg.chat.memory_limit)
-                            {
-                                engine.store.trace(
-                                    &event.session(),
-                                    "memory_error",
-                                    &err.to_string(),
-                                );
-                            } else {
-                                engine.store.trace(
-                                    &event.session(),
-                                    "memory_saved",
-                                    &format!("saved {count} memories"),
-                                );
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(err) => {
-                            engine
-                                .store
-                                .trace(&event.session(), "memory_error", &err.to_string())
-                        }
-                    }
-                });
-            } else {
-                self.store
-                    .trace(&e.session(), "memory_skipped", "model is busy");
-            }
+            tokio::spawn(async move {
+                engine
+                    .drain_memory_windows(event, settings.memory_extract_every)
+                    .await;
+            });
         }
         let (reply, sticker) = extract_sticker(&reply);
         if let Some(id) = sticker {
@@ -400,12 +463,115 @@ impl Engine {
         }
         Ok(())
     }
-    async fn generate_reply(&self, e: &Event, settings: &Settings) -> Result<String> {
+
+    async fn drain_memory_windows(&self, event: Event, threshold: usize) {
+        let owner = self.cfg.chat.owners.iter().any(|id| id == &event.sender);
+        let Some(scope) = auto_memory_scope(self.cfg.chat.memory_permission, owner, &event) else {
+            return;
+        };
+        let mut minimum = threshold;
+        loop {
+            let window = match self
+                .store
+                .claim_memory_extract_window(&event, minimum, 20, 20_000)
+            {
+                Ok(Some(w)) => w,
+                Ok(None) => break,
+                Err(_) => break,
+            };
+            let permit = match self.permit.clone().try_acquire_owned() {
+                Ok(p) => p,
+                Err(_) => {
+                    let _ = self.store.defer_busy_memory_extraction(&window, 30);
+                    self.store.trace(
+                        &event.session(),
+                        "memory_skipped",
+                        "model busy retry_after=30",
+                    );
+                    break;
+                }
+            };
+            let extracted = self.model.extract_memories(&self.cfg, &window).await;
+            drop(permit);
+            match extracted {
+                Ok(drafts) => match self.store.commit_extracted_memories(
+                    &window,
+                    &scope,
+                    &drafts,
+                    self.cfg.chat.memory_limit,
+                ) {
+                    Ok(count) => {
+                        self.store.trace(
+                            &event.session(),
+                            "memory_saved",
+                            &format!(
+                                "window_turns={} saved={count}",
+                                window.messages.iter().filter(|m| m.role == "user").count()
+                            ),
+                        );
+                        minimum = 1;
+                    }
+                    Err(_) => {
+                        let retry_after = self
+                            .store
+                            .defer_memory_extraction(&window, 30)
+                            .unwrap_or(30);
+                        self.store.trace(
+                            &event.session(),
+                            "memory_error",
+                            &format!(
+                                "failure=commit retry_after={retry_after} window_turns={}",
+                                window.messages.iter().filter(|m| m.role == "user").count()
+                            ),
+                        );
+                        break;
+                    }
+                },
+                Err(_) => {
+                    let retry_after = self
+                        .store
+                        .defer_memory_extraction(&window, 30)
+                        .unwrap_or(30);
+                    self.store.trace(
+                        &event.session(),
+                        "memory_error",
+                        &format!(
+                            "failure=model retry_after={retry_after} window_turns={}",
+                            window.messages.iter().filter(|m| m.role == "user").count()
+                        ),
+                    );
+                    break;
+                }
+            }
+        }
+    }
+    async fn generate_reply(
+        &self,
+        e: &Event,
+        settings: &Settings,
+        reply_deadline: Instant,
+        retrieval_deadline: Instant,
+    ) -> Result<String> {
         let mut messages = self
             .model
-            .conversation(&self.cfg, &self.store, e, &e.text)?;
+            .conversation_with_retrieval(
+                &self.cfg,
+                &self.store,
+                &self.retrieval,
+                e,
+                &e.text,
+                settings.memory_recall,
+                available_retrieval_budget(
+                    reply_deadline.saturating_duration_since(Instant::now()),
+                    retrieval_deadline.saturating_duration_since(Instant::now()),
+                    1,
+                    self.cfg.model.timeout_secs,
+                ),
+            )
+            .await?;
         let owner = self.cfg.chat.owners.iter().any(|id| id == &e.sender);
         let allow_remember = !settings.dry_run
+            && self.cfg.chat.memory_permission != crate::config::Permission::Off
             && Store::permission_allowed(self.cfg.chat.memory_permission, owner, e.is_private());
         let tools = ModelClient::tool_schemas(
             allow_remember,
@@ -422,7 +588,20 @@ impl Engine {
             }
             messages.push(completion.assistant_message);
             for call in completion.calls {
-                let result = self.execute_tool(e, settings, owner, &call).await;
+                let result = self
+                    .execute_tool(
+                        e,
+                        settings,
+                        owner,
+                        &call,
+                        available_retrieval_budget(
+                            reply_deadline.saturating_duration_since(Instant::now()),
+                            retrieval_deadline.saturating_duration_since(Instant::now()),
+                            2 - round,
+                            self.cfg.model.timeout_secs,
+                        ),
+                    )
+                    .await;
                 match result {
                     Ok(value) => {
                         self.store.trace(&e.session(), "tool", &call.name);
@@ -443,20 +622,33 @@ impl Engine {
         settings: &Settings,
         owner: bool,
         call: &ToolCall,
+        retrieval_budget: Duration,
     ) -> Result<String> {
         let args = &call.arguments;
         let output = match call.name.as_str() {
             "search_memory" => {
                 let query = args["query"].as_str().unwrap_or("");
-                serde_json::to_string(&self.store.recall(
-                    e,
-                    query,
-                    settings.memory_recall,
-                    owner && e.is_private(),
-                )?)?
+                let memories = match self
+                    .retrieval
+                    .recall(
+                        &self.cfg.retrieval,
+                        &self.store,
+                        e,
+                        query,
+                        10,
+                        owner && e.is_private(),
+                        retrieval_budget,
+                    )
+                    .await
+                {
+                    Ok(memories) => memories,
+                    Err(_) => Vec::new(),
+                };
+                serde_json::to_string(&memories)?
             }
             "remember" => {
                 if settings.dry_run
+                    || self.cfg.chat.memory_permission == crate::config::Permission::Off
                     || !Store::permission_allowed(
                         self.cfg.chat.memory_permission,
                         owner,
@@ -996,11 +1188,159 @@ fn mood_signal(text: &str) -> Option<f32> {
     }
 }
 
+fn auto_memory_scope(
+    permission: crate::config::Permission,
+    owner: bool,
+    event: &Event,
+) -> Option<String> {
+    if !event.is_private() || event.proactive {
+        return None;
+    }
+    match permission {
+        crate::config::Permission::Off => None,
+        crate::config::Permission::OwnerPrivate if owner => Some("*".into()),
+        crate::config::Permission::OwnerPrivate => None,
+        crate::config::Permission::Everyone => Some(event.session()),
+    }
+}
+
+fn bounded_embedding_batch_size(configured: usize) -> usize {
+    configured.clamp(1, 64)
+}
+
+const RETRIEVAL_BUDGET_SECS: u64 = 6;
+const MAX_RETRIEVAL_ATTEMPTS: u64 = 3;
+
+fn available_retrieval_budget(
+    reply_remaining: Duration,
+    retrieval_remaining: Duration,
+    remaining_model_rounds: usize,
+    model_timeout: u64,
+) -> Duration {
+    reply_remaining
+        .saturating_sub(
+            Duration::from_secs(model_timeout).saturating_mul(remaining_model_rounds as u32),
+        )
+        .min(retrieval_remaining)
+        .min(Duration::from_secs(RETRIEVAL_BUDGET_SECS))
+}
+
+fn bounded_reply_timeout(model_timeout: u64) -> Duration {
+    Duration::from_secs(model_timeout.saturating_mul(3)).saturating_add(Duration::from_secs(
+        RETRIEVAL_BUDGET_SECS * MAX_RETRIEVAL_ATTEMPTS,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Permission;
+    use crate::{config::Permission, store::MemoryDraft};
     use std::path::Path;
+
+    #[test]
+    fn automatic_memory_scope_obeys_permission_and_event_scope() {
+        let event = Event {
+            id: "scope".into(),
+            channel: Channel::Onebot,
+            scene: Scene::Private,
+            target: "u".into(),
+            sender: "u".into(),
+            sender_name: String::new(),
+            text: String::new(),
+            mentioned: false,
+            timestamp: 0,
+            attachments: vec![],
+            reply_to: None,
+            proactive: false,
+        };
+        assert_eq!(auto_memory_scope(Permission::Off, true, &event), None);
+        assert_eq!(
+            auto_memory_scope(Permission::OwnerPrivate, false, &event),
+            None
+        );
+        assert_eq!(
+            auto_memory_scope(Permission::OwnerPrivate, true, &event),
+            Some("*".into())
+        );
+        assert_eq!(
+            auto_memory_scope(Permission::Everyone, false, &event),
+            Some(event.session())
+        );
+        let mut group = event.clone();
+        group.scene = Scene::Group;
+        assert_eq!(auto_memory_scope(Permission::Everyone, true, &group), None);
+    }
+
+    #[test]
+    fn embedding_worker_batch_size_is_bounded() {
+        assert_eq!(bounded_embedding_batch_size(0), 1);
+        assert_eq!(bounded_embedding_batch_size(16), 16);
+        assert_eq!(bounded_embedding_batch_size(1000), 64);
+    }
+
+    #[test]
+    fn reply_budget_reserves_time_for_remaining_model_rounds() {
+        assert_eq!(
+            available_retrieval_budget(Duration::from_secs(70), Duration::from_secs(2), 1, 3,),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            available_retrieval_budget(Duration::from_secs(8), Duration::from_secs(4), 1, 3,),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            available_retrieval_budget(Duration::from_secs(3), Duration::from_secs(4), 1, 3,),
+            Duration::ZERO
+        );
+        assert_eq!(bounded_reply_timeout(10), Duration::from_secs(48));
+    }
+
+    #[tokio::test]
+    async fn explicit_memory_search_still_works_when_automatic_recall_is_zero() {
+        let mut cfg = Config::default();
+        cfg.chat.memory_recall = 0;
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let event = Event {
+            id: "explicit-search".into(),
+            channel: Channel::Onebot,
+            scene: Scene::Private,
+            target: "u".into(),
+            sender: "u".into(),
+            sender_name: String::new(),
+            text: String::new(),
+            mentioned: false,
+            timestamp: 0,
+            attachments: vec![],
+            reply_to: None,
+            proactive: false,
+        };
+        let drafts = (0..12)
+            .map(|index| MemoryDraft {
+                session: event.session(),
+                kind: MemoryKind::Fact,
+                subject: format!("饮品偏好{index}"),
+                text: "喜欢喝茶".into(),
+                importance: 3,
+            })
+            .collect::<Vec<_>>();
+        store.add_memories(&drafts, 20).unwrap();
+        let engine = Engine::new(Arc::new(cfg), store).unwrap();
+        let mut settings = engine.settings.lock().await.clone();
+        settings.memory_recall = 0;
+        let call = ToolCall {
+            id: "search".into(),
+            name: "search_memory".into(),
+            arguments: serde_json::json!({"query":"饮品"}),
+        };
+
+        let output = engine
+            .execute_tool(&event, &settings, false, &call, Duration::from_secs(3))
+            .await
+            .unwrap();
+        let memories: serde_json::Value = serde_json::from_str(&output).unwrap();
+
+        assert_eq!(memories.as_array().unwrap().len(), 10);
+    }
 
     #[test]
     fn negative_mood_signals_take_precedence_over_positive_substrings() {

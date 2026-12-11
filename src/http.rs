@@ -101,6 +101,7 @@ pub fn router(engine: Engine, cfg: Arc<Config>, token: &str) -> Router {
         )
         .route("/api/memories", get(memories).post(add_memory))
         .route("/api/memories/import", post(import_memories))
+        .route("/api/memories/{id}/sources", get(memory_sources))
         .route(
             "/api/memories/{id}",
             put(update_memory).delete(delete_memory),
@@ -348,7 +349,7 @@ async fn traces(
 async fn get_settings(State(s): State<AppState>) -> Json<Value> {
     let x = s.engine.settings_handle().lock().await.clone();
     Json(
-        json!({"enabled":x.enabled,"dry_run":x.dry_run,"persona":x.persona,"group_mode":x.group_mode,"voice_replies":x.voice_replies,"proactive":x.proactive,"context_messages":x.context_messages,"group_keywords":x.group_keywords,"cooldown_secs":x.cooldown_secs,"memory_limit":x.memory_limit,"memory_recall":x.memory_recall,"auto_memory":x.auto_memory,"awake_start":x.awake_start,"awake_end":x.awake_end,"utc_offset_hours":x.utc_offset_hours,"proactive_interval_minutes":x.proactive_interval_minutes,"proactive_sessions":x.proactive_sessions,"proactive_goals":x.proactive_goals,"night_message":x.night_message,"night_message_hour":x.night_message_hour,"max_reply_chars":s.cfg.chat.max_reply_chars,"max_reply_parts":s.cfg.chat.max_reply_parts,"model_name":s.cfg.model.name,"vision":s.cfg.model.vision,"tts_model":s.cfg.voice.tts_model,"asr_model":s.cfg.voice.asr_model,"tts_voice":s.cfg.voice.tts_voice,"sticker_count":s.store.stickers(100).map(|x|x.len()).unwrap_or(0)}),
+        json!({"enabled":x.enabled,"dry_run":x.dry_run,"persona":x.persona,"group_mode":x.group_mode,"voice_replies":x.voice_replies,"proactive":x.proactive,"context_messages":x.context_messages,"group_keywords":x.group_keywords,"cooldown_secs":x.cooldown_secs,"memory_limit":x.memory_limit,"memory_recall":x.memory_recall,"memory_extract_every":x.memory_extract_every,"auto_memory":x.auto_memory,"awake_start":x.awake_start,"awake_end":x.awake_end,"utc_offset_hours":x.utc_offset_hours,"proactive_interval_minutes":x.proactive_interval_minutes,"proactive_sessions":x.proactive_sessions,"proactive_goals":x.proactive_goals,"night_message":x.night_message,"night_message_hour":x.night_message_hour,"max_reply_chars":s.cfg.chat.max_reply_chars,"max_reply_parts":s.cfg.chat.max_reply_parts,"model_name":s.cfg.model.name,"vision":s.cfg.model.vision,"tts_model":s.cfg.voice.tts_model,"asr_model":s.cfg.voice.asr_model,"tts_voice":s.cfg.voice.tts_voice,"sticker_count":s.store.stickers(100).map(|x|x.len()).unwrap_or(0)}),
     )
 }
 async fn put_settings(
@@ -360,6 +361,7 @@ async fn put_settings(
         || !["mention", "keyword", "all"].contains(&v.group_mode.as_str())
         || !(1..=100_000).contains(&v.memory_limit)
         || v.memory_recall > 20
+        || !(1..=20).contains(&v.memory_extract_every)
         || v.awake_start > 23
         || !(1..=24).contains(&v.awake_end)
         || !(-12..=14).contains(&v.utc_offset_hours)
@@ -448,6 +450,23 @@ async fn memories(
     Ok(Json(json!(
         s.store.memories(&q.session, &q.q, q.limit, q.offset)?
     )))
+}
+#[derive(Deserialize)]
+struct MemorySourceQuery {
+    session: String,
+}
+async fn memory_sources(
+    State(s): State<AppState>,
+    Path(id): Path<i64>,
+    Query(q): Query<MemorySourceQuery>,
+) -> Result<Json<Value>, ApiError> {
+    if q.session.is_empty() || q.session.len() > 512 {
+        return Err(ApiError::bad("invalid memory session"));
+    }
+    let Some(sources) = s.store.sources(id, &q.session)? else {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "memory not found"));
+    };
+    Ok(Json(json!(sources)))
 }
 async fn add_memory(
     State(s): State<AppState>,
@@ -804,6 +823,7 @@ mod tests {
         let found: Value = serde_json::from_slice(&bytes).unwrap();
         let id = found[0]["id"].as_i64().unwrap();
         assert_eq!(found[0]["kind"], "profile");
+        assert_eq!(found[0]["source_count"], 0);
         let response = app.clone().oneshot(Request::builder().method("PUT").uri(format!("/api/memories/{id}")).header(axum::http::header::AUTHORIZATION,auth).header(axum::http::header::CONTENT_TYPE,"application/json").body(Body::from(r#"{"session":"*","kind":"style","subject":"answers","text":"prefers brief replies","importance":4}"#)).unwrap()).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let response = app.oneshot(Request::builder().method("POST").uri("/api/memories/import").header(axum::http::header::AUTHORIZATION,auth).header(axum::http::header::CONTENT_TYPE,"application/json").body(Body::from(r#"[{"session":"*","kind":"experience","subject":"conversation","text":"enjoys discussing music","importance":2}]"#)).unwrap()).await.unwrap();
@@ -816,6 +836,467 @@ mod tests {
             serde_json::from_slice::<Value>(&bytes).unwrap()["imported"],
             1
         );
+    }
+
+    #[tokio::test]
+    async fn legacy_memory_json_without_new_fields_remains_editable_and_exportable() {
+        let cfg = Arc::new(Config::default());
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let legacy_session = serde_json::to_string(&("onebot", "private", "legacy-user")).unwrap();
+        let engine = Engine::new(cfg.clone(), store).unwrap();
+        let app = router(engine, cfg, "a sufficiently long test token value");
+        let auth = "Bearer a sufficiently long test token value";
+
+        // Existing JSON exports omitted `kind` and `source_count`.
+        let imported = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/memories/import")
+                    .header(axum::http::header::AUTHORIZATION, auth)
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!([{
+                            "session": legacy_session,
+                            "subject": "旧主题",
+                            "text": "旧版导入记录",
+                            "importance": 2
+                        }])
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(imported.status(), StatusCode::OK);
+        let listed = app.clone().oneshot(
+            Request::builder().uri("/api/memories?session=%5B%22onebot%22%2C%22private%22%2C%22legacy-user%22%5D")
+                .header(axum::http::header::AUTHORIZATION, auth)
+                .body(Body::empty()).unwrap()
+        ).await.unwrap();
+        assert_eq!(listed.status(), StatusCode::OK);
+        let bytes = http_body_util::BodyExt::collect(listed.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let exported: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(exported.as_array().unwrap().len(), 1);
+        let old = &exported[0];
+        assert_eq!(old["kind"], "fact");
+        assert_eq!(old["source_count"], 0);
+
+        let updated = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/memories/{}", old["id"]))
+                    .header(axum::http::header::AUTHORIZATION, auth)
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "session": old["session"],
+                            "subject": old["subject"],
+                            "text": old["text"],
+                            "importance": old["importance"]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn settings_roundtrip_exposes_and_validates_memory_extract_threshold() {
+        let cfg = Arc::new(Config::default());
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let engine = Engine::new(cfg.clone(), store).unwrap();
+        let app = router(engine, cfg, "a sufficiently long test token value");
+        let auth = "Bearer a sufficiently long test token value";
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/settings")
+                    .header(axum::http::header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let settings: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(settings["memory_extract_every"], 4);
+        assert_eq!(settings["memory_recall"], 6);
+        let mut put = settings.as_object().unwrap().clone();
+        put.insert("memory_recall".into(), json!(0));
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/settings")
+                    .header(axum::http::header::AUTHORIZATION, auth)
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(Value::Object(put).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/settings")
+                    .header(axum::http::header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["memory_recall"],
+            0
+        );
+        let mut put = settings.as_object().unwrap().clone();
+        put.insert("memory_recall".into(), json!(20));
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/settings")
+                    .header(axum::http::header::AUTHORIZATION, auth)
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(Value::Object(put).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut put = settings.as_object().unwrap().clone();
+        put.insert("memory_recall".into(), json!(21));
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/settings")
+                    .header(axum::http::header::AUTHORIZATION, auth)
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(Value::Object(put).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let mut put = settings.as_object().unwrap().clone();
+        put.insert("memory_recall".into(), json!(-1));
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/settings")
+                    .header(axum::http::header::AUTHORIZATION, auth)
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(Value::Object(put).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let mut put = settings.as_object().unwrap().clone();
+        put.insert("memory_extract_every".into(), json!(1));
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/settings")
+                    .header(axum::http::header::AUTHORIZATION, auth)
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(Value::Object(put).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut put = settings.as_object().unwrap().clone();
+        put.insert("memory_extract_every".into(), json!(0));
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/settings")
+                    .header(axum::http::header::AUTHORIZATION, auth)
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(Value::Object(put).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let mut put = settings.as_object().unwrap().clone();
+        put.insert("memory_extract_every".into(), json!(20));
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/settings")
+                    .header(axum::http::header::AUTHORIZATION, auth)
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(Value::Object(put).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut put = settings.as_object().unwrap().clone();
+        put.insert("memory_extract_every".into(), json!(21));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/settings")
+                    .header(axum::http::header::AUTHORIZATION, auth)
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(Value::Object(put).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn memory_sources_are_authenticated_scoped_and_return_reference_metadata() {
+        let cfg = Arc::new(Config::default());
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let shared = MemoryDraft {
+            session: "*".into(),
+            kind: MemoryKind::Profile,
+            subject: "饮品偏好".into(),
+            text: "喜欢茶".into(),
+            importance: 3,
+        };
+        let personal = MemoryDraft {
+            session: serde_json::to_string(&("onebot", "private", "alice")).unwrap(),
+            kind: MemoryKind::Fact,
+            subject: "会话偏好".into(),
+            text: "喜欢简短回复".into(),
+            importance: 2,
+        };
+        let event = crate::types::Event {
+            id: "source-test".into(),
+            channel: crate::types::Channel::Onebot,
+            scene: crate::types::Scene::Private,
+            target: "alice".into(),
+            sender: "alice".into(),
+            sender_name: "Alice".into(),
+            text: String::new(),
+            mentioned: false,
+            timestamp: 123,
+            attachments: vec![],
+            reply_to: None,
+            proactive: false,
+        };
+        let source_session = event.session();
+        let original = "茶".repeat(400);
+        store.record(&event, &original, "已记下", 10).unwrap();
+        store
+            .add_memories_with_sources(
+                &[
+                    (
+                        shared,
+                        vec![crate::store::MemorySourceInput {
+                            source_session: source_session.clone(),
+                            message_id: 1,
+                            role: "user".into(),
+                            created_at: 123,
+                        }],
+                    ),
+                    (
+                        personal,
+                        vec![crate::store::MemorySourceInput {
+                            source_session: source_session.clone(),
+                            message_id: 1,
+                            role: "user".into(),
+                            created_at: 123,
+                        }],
+                    ),
+                ],
+                10,
+            )
+            .unwrap();
+        let id = store.memories("*", "饮品", 10, 0).unwrap()[0].id;
+        let personal_id = store.memories("*", "会话", 10, 0).unwrap()[0].id;
+        let engine = Engine::new(cfg.clone(), store.clone()).unwrap();
+        let app = router(engine, cfg, "a sufficiently long test token value");
+        let uri = format!("/api/memories/{id}/sources?session=*");
+        let unauthorized = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&uri)
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        "Bearer a sufficiently long test token value",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let sources: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(sources.as_array().unwrap().len(), 1);
+        assert_eq!(sources[0]["source_session"], source_session);
+        assert_eq!(sources[0]["message_id"], 1);
+        assert_eq!(sources[0]["original_present"], true);
+        assert_eq!(sources[0]["preview"].as_str().unwrap().chars().count(), 300);
+        let shared_in_session = app.clone().oneshot(
+            Request::builder().uri(format!("/api/memories/{id}/sources?session=%5B%22onebot%22%2C%22private%22%2C%22alice%22%5D"))
+                .header(axum::http::header::AUTHORIZATION, "Bearer a sufficiently long test token value")
+                .body(Body::empty()).unwrap()
+        ).await.unwrap();
+        assert_eq!(shared_in_session.status(), StatusCode::OK);
+        let bytes = http_body_util::BodyExt::collect(shared_in_session.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()[0]["source_session"],
+            source_session
+        );
+
+        let personal_in_all = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/memories/{personal_id}/sources?session=*"))
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        "Bearer a sufficiently long test token value",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(personal_in_all.status(), StatusCode::OK);
+        let bytes = http_body_util::BodyExt::collect(personal_in_all.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let personal_in_session = app.clone().oneshot(
+            Request::builder().uri(format!("/api/memories/{personal_id}/sources?session=%5B%22onebot%22%2C%22private%22%2C%22alice%22%5D"))
+                .header(axum::http::header::AUTHORIZATION, "Bearer a sufficiently long test token value")
+                .body(Body::empty()).unwrap()
+        ).await.unwrap();
+        assert_eq!(personal_in_session.status(), StatusCode::OK);
+        let bytes = http_body_util::BodyExt::collect(personal_in_session.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let wrong_session = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/memories/{personal_id}/sources?session=private%3Abob"
+                    ))
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        "Bearer a sufficiently long test token value",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_session.status(), StatusCode::NOT_FOUND);
+
+        store
+            .add_typed_memory("*", MemoryKind::Fact, "manual", "manual note", 2, 10)
+            .unwrap();
+        let manual = store.memories("*", "manual", 10, 0).unwrap()[0].id;
+        let empty = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/memories/{manual}/sources?session=*"))
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        "Bearer a sufficiently long test token value",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty.status(), StatusCode::OK);
+        let bytes = http_body_util::BodyExt::collect(empty.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!([]));
+
+        let missing = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/memories/999999/sources?session=*"))
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        "Bearer a sufficiently long test token value",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     }
 
     #[test]

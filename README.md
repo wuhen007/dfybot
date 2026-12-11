@@ -63,6 +63,30 @@ The panel is a dependency-free single-page app: no CDN, fonts or script librarie
 
 The panel does not change server configuration. Model, channel and voice service URLs and keys, as well as the owner list, session allowlist and memory write permission, are configured through `config.toml` or environment variables only.
 
+## Long-term memory behavior
+
+Automatic extraction runs after a generated private-chat reply is saved and groups complete user/assistant turns. It waits for four turns by default; the panel setting `memory_extract_every` accepts values from 1 to 20. Group and proactive messages never start automatic extraction.
+
+`chat.memory_permission` controls both automatic extraction and explicit memory writes:
+
+| Setting | Behavior |
+| --- | --- |
+| `off` | Disable background extraction and explicit memory writes |
+| `owner_private` | Extract only the owner's private chats and store the result in the shared `*` scope; it is visible only where the owner's private scope permits it |
+| `everyone` | Extract private chats into their exact session scope |
+
+Memory search uses a SQLite FTS5 lexical index with Chinese bigram tokenization and BM25 ranking. `chat.memory_recall = 0` disables automatic memory injection into the prompt, while the model's explicit `search_memory` tool remains available and returns at most 10 results. Automatic injection is bounded to six memories and does not include source-message text.
+
+Optional semantic retrieval is controlled by `[retrieval]` in `config.toml`; `retrieval.enabled` defaults to `false`, so existing configurations continue to use lexical FTS. When enabled, each memory's `subject` and `text` are embedded and the resulting vectors are stored in SQLite. The current question is embedded only for that retrieval request and is not persisted. Retrieval is filtered by the existing session/shared-memory visibility rules before candidates are reranked.
+
+The defaults point at SiliconFlow with embedding model `BAAI/bge-m3` and `retrieval.embedding.dimensions = 1024` (accepted range: 1 through 4096); this value must match the vector size returned by the embedding service. Only SiliconFlow `Qwen/Qwen3-*` models currently receive a `dimensions` request parameter. Configure other services and models with their native output dimension. The default reranker is `BAAI/bge-reranker-v2-m3`; SiliconFlow currently lists it as free, but that listing is not a durable quota or SLA promise. `AURABOT_RETRIEVAL_KEY` is the default API-key environment variable for both services; set `retrieval.embedding.api_key_env` or `retrieval.reranker.api_key_env` to override it. Custom endpoints and models are configured with `retrieval.embedding.base_url`, `retrieval.embedding.model`, `retrieval.reranker.base_url` and `retrieval.reranker.model`.
+
+Automatic recall and explicit `search_memory` calls wait for semantic reranking, with a configurable timeout of 1–3 seconds and a hard cap of 3 seconds. If reranking fails, the RRF hybrid order is retained; if query embedding fails or there are no valid stored-vector candidates, retrieval uses the existing SQLite FTS5/BM25 results. The background worker regenerates vectors when the embedding model, endpoint or dimensions change. Memory capacity may be configured up to 100,000 entries; vector lookup performs an exact scan at that scale, which is a known latency caveat.
+
+Sources are references rather than copied transcripts: the server stores the originating session, message ID, role, timestamp and a content hash. The management panel can request a dynamic preview of up to 300 characters while the original message still exists; after it is cleaned up, the source remains only as metadata. Forgetting a session removes its source references while retaining a shared memory that may have other sources.
+
+The first release does not include group question-and-answer learning or owner approval, a standalone knowledge base, or model-provider settings. Those remain separate follow-up work.
+
 ## Channels
 
 ### OneBot v11

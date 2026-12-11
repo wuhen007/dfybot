@@ -11,6 +11,7 @@ pub struct Config {
     pub onebot: Onebot,
     pub official: Official,
     pub voice: Voice,
+    pub retrieval: Retrieval,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -115,6 +116,35 @@ pub struct Voice {
     pub silk_encoder: String,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Retrieval {
+    pub enabled: bool,
+    pub embedding: EmbeddingService,
+    pub reranker: RetrievalService,
+    pub rerank_timeout_secs: u64,
+    pub embedding_batch_size: usize,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EmbeddingService {
+    pub base_url: String,
+    pub api_key_env: String,
+    pub model: String,
+    pub timeout_secs: u64,
+    pub dimensions: usize,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RetrievalService {
+    pub base_url: String,
+    pub api_key_env: String,
+    pub model: String,
+    pub timeout_secs: u64,
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -124,6 +154,7 @@ impl Default for Config {
             onebot: Onebot::default(),
             official: Official::default(),
             voice: Voice::default(),
+            retrieval: Retrieval::default(),
         }
     }
 }
@@ -188,6 +219,42 @@ impl Default for Voice {
         }
     }
 }
+impl Default for Retrieval {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            embedding: EmbeddingService {
+                ..EmbeddingService::default()
+            },
+            reranker: RetrievalService {
+                ..RetrievalService::default()
+            },
+            rerank_timeout_secs: 3,
+            embedding_batch_size: 16,
+        }
+    }
+}
+impl Default for RetrievalService {
+    fn default() -> Self {
+        Self {
+            base_url: "https://api.siliconflow.cn/v1".into(),
+            api_key_env: "AURABOT_RETRIEVAL_KEY".into(),
+            model: "BAAI/bge-reranker-v2-m3".into(),
+            timeout_secs: 30,
+        }
+    }
+}
+impl Default for EmbeddingService {
+    fn default() -> Self {
+        Self {
+            base_url: "https://api.siliconflow.cn/v1".into(),
+            api_key_env: "AURABOT_RETRIEVAL_KEY".into(),
+            model: "BAAI/bge-m3".into(),
+            timeout_secs: 30,
+            dimensions: 1024,
+        }
+    }
+}
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
@@ -249,8 +316,22 @@ impl Config {
             &self.voice.base_url,
             &self.official.base_url,
             &self.official.token_url,
+            &self.retrieval.embedding.base_url,
+            &self.retrieval.reranker.base_url,
         ] {
             validate_url(url, &["https", "http"])?;
+        }
+        if !(1..=3).contains(&self.retrieval.rerank_timeout_secs)
+            || !(1..=64).contains(&self.retrieval.embedding_batch_size)
+            || !(1..=120).contains(&self.retrieval.embedding.timeout_secs)
+            || !(1..=120).contains(&self.retrieval.reranker.timeout_secs)
+            || self.retrieval.embedding.model.trim().is_empty()
+            || self.retrieval.reranker.model.trim().is_empty()
+            || !(1..=4096).contains(&self.retrieval.embedding.dimensions)
+            || self.retrieval.embedding.api_key_env.trim().is_empty()
+            || self.retrieval.reranker.api_key_env.trim().is_empty()
+        {
+            bail!("invalid retrieval configuration bounds");
         }
         if !(5..=180).contains(&self.model.timeout_secs)
             || !(1..=8192).contains(&self.model.max_tokens)
@@ -320,5 +401,83 @@ mod tests {
         c.chat.persona = "missing".into();
         assert!(c.validate().is_err());
         assert!(toml::from_str::<Config>("[chat]\nmax_reply_part=3").is_err());
+    }
+
+    #[test]
+    fn memory_recall_accepts_zero_and_rejects_values_above_twenty() {
+        let mut config = Config::default();
+        config.chat.memory_recall = 0;
+        assert!(config.validate().is_ok());
+        config.chat.memory_recall = 20;
+        assert!(config.validate().is_ok());
+        config.chat.memory_recall = 21;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn retrieval_defaults_and_legacy_config_are_compatible() {
+        let config: Config = toml::from_str("").unwrap();
+        assert!(!config.retrieval.enabled);
+        assert_eq!(
+            config.retrieval.embedding.base_url,
+            "https://api.siliconflow.cn/v1"
+        );
+        assert_eq!(config.retrieval.embedding.model, "BAAI/bge-m3");
+        assert_eq!(config.retrieval.embedding.dimensions, 1024);
+        assert_eq!(config.retrieval.reranker.model, "BAAI/bge-reranker-v2-m3");
+        assert_eq!(
+            config.retrieval.embedding.api_key_env,
+            "AURABOT_RETRIEVAL_KEY"
+        );
+        assert_eq!(config.retrieval.rerank_timeout_secs, 3);
+        assert_eq!(config.retrieval.embedding_batch_size, 16);
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn retrieval_rejects_invalid_endpoint_and_bounds() {
+        let mut config = Config::default();
+        config.retrieval.embedding.base_url = "file:///tmp".into();
+        assert!(config.validate().is_err());
+        config.retrieval.embedding.base_url = "https://api.siliconflow.cn/v1".into();
+        config.retrieval.rerank_timeout_secs = 0;
+        assert!(config.validate().is_err());
+        config.retrieval.rerank_timeout_secs = 4;
+        assert!(config.validate().is_err());
+        config.retrieval.rerank_timeout_secs = 3;
+        config.retrieval.embedding_batch_size = 65;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn partial_retrieval_sections_keep_nested_defaults() {
+        let config: Config = toml::from_str(
+            "[retrieval]\nenabled = true\n[retrieval.embedding]\nmodel = \"custom-embed\"\n[retrieval.reranker]\nbase_url = \"https://rerank.example/v1\"\n",
+        ).unwrap();
+        assert!(config.retrieval.enabled);
+        assert_eq!(
+            config.retrieval.embedding.base_url,
+            "https://api.siliconflow.cn/v1"
+        );
+        assert_eq!(
+            config.retrieval.embedding.api_key_env,
+            "AURABOT_RETRIEVAL_KEY"
+        );
+        assert_eq!(config.retrieval.embedding.model, "custom-embed");
+        assert_eq!(config.retrieval.embedding.timeout_secs, 30);
+        assert_eq!(config.retrieval.embedding.dimensions, 1024);
+        assert_eq!(
+            config.retrieval.reranker.base_url,
+            "https://rerank.example/v1"
+        );
+        assert_eq!(
+            config.retrieval.reranker.api_key_env,
+            "AURABOT_RETRIEVAL_KEY"
+        );
+        assert_eq!(config.retrieval.reranker.model, "BAAI/bge-reranker-v2-m3");
+        assert_eq!(config.retrieval.reranker.timeout_secs, 30);
+        assert_eq!(config.retrieval.rerank_timeout_secs, 3);
+        assert_eq!(config.retrieval.embedding_batch_size, 16);
+        assert!(config.validate().is_ok());
     }
 }
