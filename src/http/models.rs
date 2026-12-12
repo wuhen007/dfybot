@@ -1,5 +1,7 @@
 use super::{ApiError, AppState};
-use crate::model::{ModelCapabilities, ModelProfile, SecretRef, validate_model_url};
+use crate::model::{
+    ModelCapabilities, ModelProfile, SecretRef, normalize_model_base_url, validate_model_url,
+};
 use axum::{
     Json,
     extract::{Path, State, rejection::JsonRejection},
@@ -11,6 +13,17 @@ use std::time::Duration;
 
 const PROTOCOL: &str = "openai_chat_completions";
 const MAX_API_KEY_BYTES: usize = 4096;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ModelListInput {
+    #[serde(default)]
+    profile_id: Option<String>,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -149,6 +162,79 @@ pub(super) async fn models(State(state): State<AppState>) -> Result<Json<Value>,
     })))
 }
 
+pub(super) async fn discover_models(
+    State(state): State<AppState>,
+    payload: Result<Json<ModelListInput>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(input) = payload.map_err(invalid_model_payload)?;
+    if input.profile_id.as_deref().is_some_and(|id| !valid_id(id)) {
+        return Err(ApiError::bad("模型配置标识无效"));
+    }
+    if input.base_url.as_ref().is_some_and(|url| url.len() > 2048) {
+        return Err(ApiError::bad("接口地址过长"));
+    }
+    let endpoint = input
+        .base_url
+        .as_deref()
+        .map(|url| {
+            validate_model_url(url.trim())
+                .map(normalize_model_base_url)
+                .map_err(|_| {
+                    ApiError::bad(
+                        "接口地址必须是有效的 HTTPS 地址，且不能包含账号、密码、查询参数或片段",
+                    )
+                })
+        })
+        .transpose()?;
+    let api_key = input.api_key.filter(|key| !key.is_empty());
+    if api_key.as_ref().is_some_and(|key| {
+        key.trim().is_empty()
+            || key.len() > MAX_API_KEY_BYTES
+            || reqwest::header::HeaderValue::from_str(key).is_err()
+    }) {
+        return Err(ApiError::bad("API Key 含有无效字符或长度超出限制"));
+    }
+
+    if let Some(profile_id) = input.profile_id.as_deref() {
+        let Some(profile) = state
+            .store
+            .model_profiles()?
+            .into_iter()
+            .find(|profile| profile.id == profile_id)
+        else {
+            return Err(model_profile_not_found());
+        };
+        let saved_endpoint = normalize_model_base_url(
+            validate_model_url(&profile.base_url).map_err(|_| model_request_failed())?,
+        );
+        if endpoint.as_ref().is_some_and(|endpoint| {
+            endpoint.as_str().trim_end_matches('/') != saved_endpoint.as_str().trim_end_matches('/')
+        }) && api_key.is_none()
+        {
+            return Err(ApiError::bad(
+                "更换接口地址后，请填写可用于该接口的 API Key",
+            ));
+        }
+    } else if endpoint.is_none() || api_key.is_none() {
+        return Err(ApiError::bad("获取模型列表前，请填写接口地址和 API Key"));
+    }
+
+    let catalog = state
+        .engine
+        .model_runtime()
+        .list_compatible_models(
+            input.profile_id.as_deref(),
+            endpoint.as_ref().map(reqwest::Url::as_str),
+            api_key.as_deref(),
+        )
+        .await
+        .map_err(map_model_catalog_error)?;
+    Ok(Json(json!({
+        "models": catalog.model_ids,
+        "truncated": catalog.truncated,
+    })))
+}
+
 fn model_endpoint_view(base_url: &str) -> (&'static str, String) {
     let Ok(url) = validate_model_url(base_url) else {
         return ("custom", String::new());
@@ -182,12 +268,10 @@ pub(super) async fn save_model(
         .iter()
         .any(|saved| saved.id == profile.model.id)
     {
-        return Err(ApiError::conflict("model profile id already exists"));
+        return Err(ApiError::conflict("模型配置标识已存在"));
     }
     if profile.api_key.is_none() {
-        return Err(ApiError::bad(
-            "api_key is required when creating a model profile",
-        ));
+        return Err(ApiError::bad("新建模型配置时必须填写 API Key"));
     }
     state
         .engine
@@ -225,11 +309,6 @@ pub(super) async fn delete_model(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    if state.store.active_model_profile_id()?.as_deref() == Some(&id) {
-        return Err(ApiError::conflict(
-            "the active model profile cannot be deleted",
-        ));
-    }
     let deleted = state
         .engine
         .model_runtime()
@@ -328,22 +407,18 @@ fn parse_profile_input(
     require_base_url: bool,
 ) -> Result<ParsedProfile, ApiError> {
     if input.protocol != PROTOCOL {
-        return Err(ApiError::bad(
-            "only OpenAI Chat Completions compatible profiles are supported",
-        ));
+        return Err(ApiError::bad("当前仅支持兼容 OpenAI 聊天补全接口的模型"));
     }
     if !valid_id(&id) {
-        return Err(ApiError::bad("invalid model profile id"));
+        return Err(ApiError::bad("模型配置标识无效"));
     }
     let label = input.label.trim();
     let model_id = input.model_id.trim();
     if label.is_empty() || label.chars().count() > 100 {
-        return Err(ApiError::bad(
-            "profile label must contain 1 to 100 characters",
-        ));
+        return Err(ApiError::bad("模型名称长度须为 1 至 100 个字符"));
     }
     if model_id.is_empty() || model_id.chars().count() > 200 {
-        return Err(ApiError::bad("model id must contain 1 to 200 characters"));
+        return Err(ApiError::bad("模型 ID 长度须为 1 至 200 个字符"));
     }
     if input
         .base_url
@@ -355,20 +430,20 @@ fn parse_profile_input(
         || !(0.0..=2.0).contains(&input.temperature)
     {
         return Err(ApiError::bad(
-            "model profile settings are outside supported limits",
+            "模型配置超出允许范围，请检查超时、最大输出令牌数和温度参数",
         ));
     }
     let base_url_provided = input.base_url.is_some();
     let base_url = match input.base_url.as_deref() {
-        Some(value) => validate_model_url(value.trim()).map_err(|_| {
-            ApiError::bad(
-                "model endpoint must be a valid HTTPS URL without credentials, query, or fragment",
-            )
-        })?,
+        Some(value) => validate_model_url(value.trim())
+            .map(normalize_model_base_url)
+            .map_err(|_| {
+                ApiError::bad(
+                    "接口地址必须是有效的 HTTPS 地址，且不能包含账号、密码、查询参数或片段",
+                )
+            })?,
         None if require_base_url => {
-            return Err(ApiError::bad(
-                "base_url is required when creating a model profile",
-            ));
+            return Err(ApiError::bad("新建模型配置时必须填写接口地址"));
         }
         // The update operation replaces this placeholder with the stored URL under its write lock.
         None => validate_model_url("https://example.invalid/").expect("valid placeholder URL"),
@@ -379,9 +454,7 @@ fn parse_profile_input(
             || key.len() > MAX_API_KEY_BYTES
             || HeaderValue::from_str(key).is_err()
     }) {
-        return Err(ApiError::bad(
-            "api_key has invalid characters or exceeds the supported size",
-        ));
+        return Err(ApiError::bad("API Key 含有无效字符或长度超出限制"));
     }
     Ok(ParsedProfile {
         model: ModelProfile {
@@ -418,11 +491,9 @@ fn map_model_write_error(error: anyhow::Error) -> ApiError {
     if message == "model profile not found" {
         model_profile_not_found()
     } else if message.contains("capacity reached") {
-        ApiError::conflict("model profile capacity reached (maximum 50)")
-    } else if message.contains("active model profile cannot be deleted") {
-        ApiError::conflict("the active model profile cannot be deleted")
+        ApiError::conflict("模型配置数量已达上限（最多 50 个）")
     } else if message.contains("without a usable key") {
-        ApiError::conflict("model profile is not ready to activate")
+        ApiError::conflict("模型配置没有可用的 API Key，无法激活")
     } else {
         model_request_failed()
     }
@@ -433,26 +504,84 @@ fn map_model_activation_error(error: anyhow::Error) -> ApiError {
     if message == "model profile not found" {
         model_profile_not_found()
     } else if message.contains("secret") || message.contains("key") || message.contains("profile") {
-        ApiError::conflict("model profile is not ready to activate")
+        ApiError::conflict("模型配置没有可用的 API Key，无法激活")
     } else {
         model_request_failed()
     }
 }
 
 fn model_profile_not_found() -> ApiError {
-    ApiError::new(StatusCode::NOT_FOUND, "model profile not found")
+    ApiError::new(StatusCode::NOT_FOUND, "找不到此模型配置")
 }
 
 fn model_request_failed() -> ApiError {
     ApiError::new(
         StatusCode::INTERNAL_SERVER_ERROR,
-        "model profile request failed",
+        "模型配置操作失败，请稍后重试",
     )
 }
 
-fn invalid_model_payload(error: JsonRejection) -> ApiError {
+fn map_model_catalog_error(error: anyhow::Error) -> ApiError {
+    let message = error
+        .chain()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    if message.contains("http 401") || message.contains("http 403") {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "上游拒绝了 API Key，请检查密钥是否正确且具备读取模型列表的权限",
+        )
+    } else if message.contains("http 404") || message.contains("http 405") {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "模型列表接口未找到或不支持 GET 请求，请检查接口地址；完整路径应为 /v1/models，Base URL 填到 /v1 即可",
+        )
+    } else if message.contains("http 429") {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "上游请求过于频繁，请稍后再获取模型列表",
+        )
+    } else if message.contains("http 5") {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "上游模型服务暂时不可用，请稍后重试",
+        )
+    } else if message.contains("timeout") || message.contains("timed out") {
+        ApiError::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            "连接上游模型服务超时，请检查网络或稍后重试",
+        )
+    } else if message.contains("dns") || message.contains("public") || message.contains("resolve") {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "服务器无法安全连接此上游地址，请确认域名可公开访问且解析正常",
+        )
+    } else if message.contains("secret")
+        || message.contains("api key")
+        || message.contains("key is")
+    {
+        ApiError::bad("未找到可用的 API Key，请检查密钥配置")
+    } else if message.contains("invalid model list json")
+        || message.contains("no model list")
+        || message.contains("no usable model ids")
+    {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "上游已响应，但返回内容中没有可识别的模型列表；接口需返回 data 数组及模型 id，或 models 数组",
+        )
+    } else {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "获取上游模型列表失败，请检查接口地址、网络连接和上游服务状态",
+        )
+    }
+}
+
+fn invalid_model_payload(_error: JsonRejection) -> ApiError {
     // Serde errors may include an unexpected value or field name from the request.
-    ApiError::new(error.status(), "invalid model profile JSON")
+    ApiError::new(StatusCode::BAD_REQUEST, "模型配置数据格式无效")
 }
 
 #[cfg(test)]

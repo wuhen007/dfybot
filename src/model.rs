@@ -13,6 +13,7 @@ use reqwest::Client;
 use reqwest::Url;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::{
     error::Error as StdError,
     future::Future,
@@ -112,6 +113,11 @@ pub struct ModelHealth {
     pub model: String,
     pub error_class: Option<ModelErrorClass>,
     pub tools_verified: bool,
+}
+
+pub struct CompatibleModelCatalog {
+    pub model_ids: Vec<String>,
+    pub truncated: bool,
 }
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -362,6 +368,103 @@ impl ModelRuntime {
             .and_then(|profile| profile.secret_ref.resolve(&self.secrets))
             .is_ok())
     }
+    pub async fn list_compatible_models(
+        &self,
+        profile_id: Option<&str>,
+        base_url: Option<&str>,
+        api_key_override: Option<&str>,
+    ) -> Result<CompatibleModelCatalog> {
+        let (base_url, api_key, timeout) = if let Some(profile_id) = profile_id {
+            let row = self
+                .store
+                .model_profiles()?
+                .into_iter()
+                .find(|profile| profile.id == profile_id)
+                .ok_or_else(|| anyhow::anyhow!("model profile not found"))?;
+            let profile = model_from_stored(&row)?;
+            let endpoint = base_url
+                .map(|url| validate_model_url(url).map(normalize_model_base_url))
+                .transpose()?
+                .unwrap_or_else(|| profile.base_url.clone());
+            let same_endpoint = endpoint.as_str().trim_end_matches('/')
+                == profile.base_url.as_str().trim_end_matches('/');
+            let api_key = match api_key_override.filter(|key| !key.is_empty()) {
+                Some(key) => key.to_owned(),
+                None if same_endpoint => profile.secret_ref.resolve(&self.secrets)?,
+                None => anyhow::bail!("api key is required for a changed endpoint"),
+            };
+            (
+                endpoint,
+                api_key,
+                profile.timeout.min(Duration::from_secs(15)),
+            )
+        } else {
+            let endpoint = normalize_model_base_url(validate_model_url(
+                base_url.ok_or_else(|| anyhow::anyhow!("model endpoint is required"))?,
+            )?);
+            let api_key = api_key_override
+                .filter(|key| !key.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("api key is required"))?
+                .to_owned();
+            (endpoint, api_key, Duration::from_secs(15))
+        };
+
+        if api_key.trim().is_empty()
+            || api_key.len() > 4096
+            || reqwest::header::HeaderValue::from_str(&api_key).is_err()
+        {
+            anyhow::bail!("api key is invalid");
+        }
+
+        let transport = ModelTransport::new(&base_url, timeout)?;
+        let endpoint = model_catalog_url(&base_url);
+        let response = transport
+            .client
+            .get(endpoint)
+            .bearer_auth(&api_key)
+            .send()
+            .await
+            .map_err(sanitized_network_error)?;
+        let status = response.status();
+        if !status.is_success() {
+            anyhow::bail!("upstream model list returned HTTP {}", status.as_u16());
+        }
+        let body = read_bounded_body(response, 1024 * 1024).await?;
+        let payload: Value = serde_json::from_slice(&body)
+            .map_err(|_| anyhow::anyhow!("upstream returned invalid model list JSON"))?;
+        let rows = payload
+            .as_array()
+            .or_else(|| payload.get("data").and_then(Value::as_array))
+            .or_else(|| payload.get("models").and_then(Value::as_array))
+            .or_else(|| {
+                payload
+                    .get("result")
+                    .and_then(|result| result.get("data"))
+                    .and_then(Value::as_array)
+            })
+            .ok_or_else(|| anyhow::anyhow!("upstream response has no model list"))?;
+        let ids: BTreeSet<String> = rows
+            .iter()
+            .filter_map(|row| {
+                row.as_str().or_else(|| {
+                    row.get("id")
+                        .or_else(|| row.get("model"))
+                        .and_then(Value::as_str)
+                })
+            })
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && id.chars().count() <= 200)
+            .map(str::to_owned)
+            .collect();
+        if ids.is_empty() {
+            anyhow::bail!("upstream returned no usable model ids");
+        }
+        let truncated = ids.len() > 500;
+        Ok(CompatibleModelCatalog {
+            model_ids: ids.into_iter().take(500).collect(),
+            truncated,
+        })
+    }
     pub fn save_profile(
         &self,
         profile: &ModelProfile,
@@ -586,13 +689,16 @@ impl ModelRuntime {
         self.save_profile(profile, None, None)
     }
     pub fn delete_profile(&self, profile_id: &str) -> Result<bool> {
-        let active = self.active.write().unwrap_or_else(|p| p.into_inner());
-        if active.as_ref().is_some_and(|s| s.profile.id == profile_id) {
-            bail!("the active model profile cannot be deleted")
-        }
+        let mut active = self.active.write().unwrap_or_else(|p| p.into_inner());
         let reference = self.secret_reference(profile_id).ok();
         let removed = self.store.delete_model_profile(profile_id)?;
         if removed {
+            if active
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.profile.id == profile_id)
+            {
+                *active = None;
+            }
             if let Some(reference) = reference.filter(|r| r.starts_with("file:")) {
                 let shared = self
                     .store
@@ -626,7 +732,7 @@ impl ModelRuntime {
 }
 
 pub fn legacy_profile(c: &Config) -> Result<ModelProfile> {
-    let base_url = validate_model_url(&c.model.base_url)?;
+    let base_url = normalize_model_base_url(validate_model_url(&c.model.base_url)?);
     let id = "legacy-default".to_owned();
     let env = c.model.api_key_env.clone();
     let profile = ModelProfile {
@@ -677,6 +783,25 @@ pub fn validate_model_url(value: &str) -> Result<Url> {
         bail!("model endpoint must be a public HTTPS URL without credentials, query, or fragment");
     }
     Ok(url)
+}
+
+pub fn normalize_model_base_url(mut url: Url) -> Url {
+    if url.path().trim_end_matches('/').rsplit('/').next() == Some("models") {
+        if let Ok(mut segments) = url.path_segments_mut() {
+            segments.pop_if_empty().pop();
+        }
+    }
+    url
+}
+
+fn model_catalog_url(base_url: &Url) -> Url {
+    let mut endpoint = base_url.clone();
+    if endpoint.path().trim_end_matches('/').rsplit('/').next() != Some("models") {
+        if let Ok(mut segments) = endpoint.path_segments_mut() {
+            segments.pop_if_empty().push("models");
+        }
+    }
+    endpoint
 }
 
 async fn test_profile_connection(
@@ -831,7 +956,7 @@ pub fn model_from_stored(row: &crate::store::StoredModelProfile) -> Result<Model
     let profile = ModelProfile {
         id: row.id.clone(),
         label: row.label.clone(),
-        base_url: validate_model_url(&row.base_url)?,
+        base_url: normalize_model_base_url(validate_model_url(&row.base_url)?),
         model_id: row.model_id.clone(),
         timeout: Duration::from_secs(row.timeout_secs),
         max_tokens: row.max_tokens,
@@ -947,7 +1072,11 @@ async fn resolve_model_addresses(
         .await
         .map_err(|_| anyhow::anyhow!("model DNS timeout"))?
         .map_err(|_| anyhow::anyhow!("model DNS lookup failed"))?;
-    if addresses.is_empty() || addresses.iter().any(|address| !is_global_ip(address.ip())) {
+    if addresses.is_empty()
+        || addresses
+            .iter()
+            .any(|address| !is_global_ip(address.ip()) && !is_clash_fake_ip(address.ip()))
+    {
         bail!("model DNS addresses rejected");
     }
     Ok(addresses
@@ -975,6 +1104,9 @@ async fn read_bounded_body(mut response: reqwest::Response, max: usize) -> Resul
         body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+fn is_clash_fake_ip(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(address) if address.octets()[0] == 198 && (18..=19).contains(&address.octets()[1]))
 }
 fn is_global_ip(ip: IpAddr) -> bool {
     match ip {

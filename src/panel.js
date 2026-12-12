@@ -95,6 +95,7 @@ const state = {
   personas: {},
   modelDraftId: '',
   modelCreate: false,
+  modelDrafts: Object.create(null),
   knowledgeFilter: { scope: 'shared', group: '', q: '', status: '', offset: 0 },
   officialGroup: '',
   officialGroupsCursor: '',
@@ -137,10 +138,16 @@ function reportError(error) {
   if (error?.status === 401) {
     state.token = '';
     sessionStorage.removeItem('aurabot-token');
+    state.modelDraftId = '';
+    state.modelCreate = false;
+    state.modelDrafts = Object.create(null);
     showLogin(error.message);
     return;
   }
-  showToast(error?.message || '请求失败');
+  const message = error?.message || '请求失败';
+  showToast(state.page === 'models' && !/[\u3400-\u9fff]/.test(message)
+    ? '模型操作失败，请检查接口地址、网络连接和配置后重试。'
+    : message);
 }
 function guarded(fn) {
   return async event => {
@@ -334,6 +341,22 @@ function decodePanelError(error) {
       : code === 40103011 || code === 40103012 ? 'QQ API 权限尚未启用'
         : code === 100001 ? 'QQ API 请求达到限流上限' : 'QQ 平台错误';
   return `${label}（错误 ${code}）`;
+}
+function modelErrorLabel(errorClass) {
+  const labels = {
+    missing_secret: '未配置 API Key',
+    unsafe_endpoint: '接口地址不安全',
+    dns_rejected: '域名解析或安全检查失败',
+    timeout: '连接超时',
+    authentication: '密钥或权限错误',
+    rate_limited: '请求过于频繁',
+    provider_rejected: '上游服务拒绝请求',
+    invalid_response: '上游返回内容无法识别',
+    tool_incompatible: '上游不支持工具调用',
+    network: '网络连接失败',
+    configuration: '模型配置不可用'
+  };
+  return labels[errorClass] || '未知错误';
 }
 async function saveSettings(patch) {
   const current = await api('/settings');
@@ -781,23 +804,90 @@ async function models(content) {
   const profiles = data.profiles || [];
   const active = profiles.find(profile => profile.id === data.active_profile_id);
   const selected = state.modelCreate ? undefined : (profiles.find(profile => profile.id === state.modelDraftId) || profiles.find(profile => profile.id === data.active_profile_id) || profiles[0]);
-  const id = input(selected?.id || '', { readOnly: true, placeholder: '保存后由服务端生成' });
-  const label = input(selected?.label || '', { maxlength: 100, placeholder: '例如：主模型' });
   const presets = data.presets || [];
   const openaiPreset = presets.find(preset => preset.id === 'openai') || presets[0];
+  const draftKey = selected?.id || '__new__';
+  const draft = state.modelDrafts[draftKey] || {};
+  const draftValue = (key, fallback) => draft[key] !== undefined ? draft[key] : fallback;
+  const id = input(selected?.id || '', { readOnly: true, placeholder: '保存后由服务端生成' });
+  const label = input(draftValue('label', selected?.label || ''), { maxlength: 100, placeholder: '例如：主模型' });
+  const provider = select([...(presets || []).map(preset => [preset.id, preset.label]), ['custom', '自定义兼容服务']], draftValue('provider', selected ? (selected.provider || 'custom') : (openaiPreset?.id || 'custom')));
   const selectedPreset = selected && presets.find(preset => preset.id === selected.provider);
-  const baseUrl = input(selected ? '' : (openaiPreset?.base_url || ''), { type: 'url', maxlength: 2048, placeholder: selected ? '当前端点已保存且不会回显；留空保持，修改时填写完整 Base URL' : '例如：https://api.example.com/v1' });
-  let baseUrlChanged = !selected;
-  const modelId = input(selected?.model_id || '', { maxlength: 200, placeholder: '例如：gpt-4.1-mini' });
-  const timeout = input(selected?.timeout_secs || 30, { type: 'number', min: 5, max: 180 });
-  const maxTokens = input(selected?.max_tokens || 2048, { type: 'number', min: 1, max: 8192 });
-  const temperature = input(selected?.temperature ?? 0.7, { type: 'number', min: 0, max: 2, step: 0.1 });
+  const baseUrl = input(draftValue('baseUrl', selected ? '' : (openaiPreset?.base_url || '')), { type: 'url', maxlength: 2048, placeholder: selected ? '当前接口地址已保存且不会回显；留空保持原地址' : '例如：https://api.example.com/v1；也可填写到 /v1/models' });
+  let baseUrlChanged = draftValue('baseUrlChanged', !selected);
+  const modelId = input(draftValue('modelId', selected?.model_id || ''), { maxlength: 200, placeholder: '选择上游模型，或手动填写模型 ID' });
+  const timeout = input(draftValue('timeout', selected?.timeout_secs || 30), { type: 'number', min: 5, max: 180 });
+  const maxTokens = input(draftValue('maxTokens', selected?.max_tokens || 2048), { type: 'number', min: 1, max: 8192 });
+  const temperature = input(draftValue('temperature', selected?.temperature ?? 0.7), { type: 'number', min: 0, max: 2, step: 0.1 });
   const passwordType = ['pass', 'word'].join('');
-  const key = input('', { type: passwordType, autocomplete: `new-${passwordType}`, placeholder: selected?.key_configured ? '已配置；留空保持原密钥' : '只在此处写入，不会回显' });
-  const tools = toggle('声明支持工具调用', !!selected?.capabilities?.tools);
-  const vision = toggle('支持视觉输入', !!selected?.capabilities?.vision);
-  const provider = select([...(presets || []).map(preset => [preset.id, preset.label]), ['custom', '自定义兼容服务']], selected ? (selected.provider || 'custom') : (openaiPreset?.id || 'custom'));
+  const key = input(draftValue('apiKey', ''), { type: passwordType, autocomplete: `new-${passwordType}`, placeholder: selected?.key_configured ? '已配置；留空保持原密钥' : '只在此处写入，不会回显' });
+  const fetchedModelIds = draftValue('modelChoices', []);
+  const modelChoices = select([
+    ['', fetchedModelIds.length ? '选择上游模型…' : '先获取上游模型列表'],
+    ...fetchedModelIds.map(modelId => [modelId, modelId])
+  ], draftValue('selectedModel', ''));
+  modelChoices.disabled = !fetchedModelIds.length;
+  const clearModelChoices = () => {
+    modelChoices.replaceChildren(h('option', { value: '', text: '先获取上游模型列表' }));
+    modelChoices.disabled = true;
+  };
+  const tools = toggle('声明支持工具调用', draftValue('tools', !!selected?.capabilities?.tools));
+  const vision = toggle('支持视觉输入', draftValue('vision', !!selected?.capabilities?.vision));
   const profileSelect = select([['', '选择模型配置…'], ...profiles.map(profile => [profile.id, `${profile.label}${profile.id === data.active_profile_id ? ' · 当前使用' : ''}`])], selected?.id || '');
+  const saveModelDraft = () => {
+    state.modelDrafts[draftKey] = {
+      provider: provider.value,
+      label: label.value,
+      baseUrl: baseUrl.value,
+      baseUrlChanged,
+      modelId: modelId.value,
+      timeout: timeout.value,
+      maxTokens: maxTokens.value,
+      temperature: temperature.value,
+      apiKey: key.value,
+      tools: tools[1].checked,
+      vision: vision[1].checked,
+      modelChoices: [...modelChoices.options].slice(1).map(option => option.value),
+      selectedModel: modelChoices.value,
+    };
+  };
+  modelChoices.addEventListener('change', () => {
+    if (modelChoices.value) modelId.value = modelChoices.value;
+    saveModelDraft();
+  });
+  modelId.addEventListener('input', () => { modelChoices.value = ''; saveModelDraft(); });
+  [label, timeout, maxTokens, temperature].forEach(control => control.addEventListener('input', saveModelDraft));
+  [tools[1], vision[1]].forEach(control => control.addEventListener('change', saveModelDraft));
+  let fetchModelsButton;
+  fetchModelsButton = button('获取模型列表', async () => {
+    const apiKey = key.value;
+    const endpoint = baseUrl.value.trim();
+    if ((!selected || baseUrlChanged) && !endpoint) throw new Error('请先填写模型接口基础地址');
+    if ((!selected || baseUrlChanged) && !apiKey.trim()) throw new Error('请填写可用于此接口的 API Key');
+    saveModelDraft();
+    fetchModelsButton.disabled = true;
+    try {
+      const request = {};
+      if (selected) request.profile_id = selected.id;
+      if (!selected || baseUrlChanged) request.base_url = endpoint;
+      if (apiKey) request.api_key = apiKey;
+      const result = await api('/models/catalog', { method: 'POST', body: JSON.stringify(request) });
+      const ids = result.models || [];
+      modelChoices.replaceChildren(
+        h('option', { value: '', text: ids.length ? '选择上游模型…' : '未找到可用模型' }),
+        ...ids.map(id => h('option', { value: id, text: id }))
+      );
+      modelChoices.disabled = !ids.length;
+      modelChoices.value = ids.includes(modelId.value.trim()) ? modelId.value.trim() : '';
+      showToast(`已获取 ${ids.length} 个模型${result.truncated ? '（列表较长，已显示前 500 个）' : ''}`);
+      saveModelDraft();
+    } finally {
+      fetchModelsButton.disabled = false;
+      saveModelDraft();
+    }
+  });
+  key.addEventListener('input', () => { clearModelChoices(); saveModelDraft(); });
+  const modelIdPicker = h('div', { class: 'model-id-picker' }, [modelId, modelChoices, fetchModelsButton]);
   const endpointWarning = h('div', { class: 'field wide' }, [notice('circle-help', '更换端点后，留空 API Key 会继续使用现有密钥，并发送给新端点。若服务商不同，请确认此密钥可用于新服务商，或同时填写新密钥。')]);
   endpointWarning.classList.toggle('hidden', !selected);
   const setBaseUrlChanged = changed => {
@@ -807,55 +897,80 @@ async function models(content) {
   profileSelect.disabled = !profiles.length;
   profileSelect.addEventListener('change', () => { state.modelCreate = false; state.modelDraftId = profileSelect.value; render().catch(reportError); });
   provider.addEventListener('change', () => {
+    clearModelChoices();
     if (provider.value === 'custom') {
       baseUrl.value = '';
     } else {
       baseUrl.value = presets.find(preset => preset.id === provider.value)?.base_url || '';
     }
     setBaseUrlChanged(!selected || provider.value !== selected.provider);
+    saveModelDraft();
   });
   baseUrl.addEventListener('input', () => {
+    clearModelChoices();
     setBaseUrlChanged(!selected || baseUrl.value.trim() !== (selectedPreset?.base_url || ''));
+    saveModelDraft();
   });
+  key.addEventListener('input', clearModelChoices);
+  const saveModelProfile = async () => {
+    if ((!selected || baseUrlChanged) && !baseUrl.value.trim()) throw new Error('请填写完整的模型接口基础地址；服务端不会回传自定义接口路径');
+    const path = selected ? `/models/${encodeURIComponent(selected.id)}` : '/models';
+    const body = { label: label.value.trim(), protocol: 'openai_chat_completions', model_id: modelId.value.trim(), timeout_secs: Number(timeout.value), max_tokens: Number(maxTokens.value), temperature: Number(temperature.value), capabilities: { tools: tools[1].checked, vision: vision[1].checked }, api_key: key.value };
+    if (baseUrlChanged) body.base_url = baseUrl.value.trim();
+    const saved = await api(path, { method: selected ? 'PUT' : 'POST', body: JSON.stringify(body) });
+    showToast('模型配置已保存'); delete state.modelDrafts[draftKey]; state.modelDraftId = saved.id || selected?.id || ''; state.modelCreate = false; await render();
+  };
+  const deleteModelProfile = async profile => {
+    const isActive = profile.id === data.active_profile_id;
+    const warning = isActive ? '此配置正在使用。删除后机器人将暂时没有可用模型，直到你激活其他配置。' : '此操作不可撤销。';
+    if (!confirm(`确定删除模型配置“${profile.label}”吗？${warning}`)) return;
+    await api(`/models/${encodeURIComponent(profile.id)}`, { method: 'DELETE' });
+    delete state.modelDrafts[profile.id];
+    if (state.modelDraftId === profile.id) state.modelDraftId = '';
+    state.modelCreate = false;
+    showToast(isActive ? '模型配置已删除；请激活其他配置以恢复机器人回复' : '模型配置已删除');
+    await render();
+  };
   const form = h('div', { class: 'form' }, [
-    field('已有配置', profileSelect), field('内部 ID', id), field('显示名称', label), field('兼容 API Base URL（HTTPS；编辑时留空保持原端点）', baseUrl, 'wide'),
-    field('模型 ID', modelId), field('超时（秒）', timeout), field('最大输出 token', maxTokens), field('Temperature', temperature),
-    field('API Key（写入后不可读取）', key, 'wide'), selected ? endpointWarning : null, tools[0],
+    field('已有配置', profileSelect), field('内部 ID', id), field('显示名称', label), field('兼容接口基础地址（HTTPS；编辑时留空保持原地址）', baseUrl, 'wide'),
+    field('API Key（写入后不可读取）', key, 'wide'), selected ? endpointWarning : null,
+    field('模型 ID（可从上游选择，也可手动填写）', modelIdPicker, 'wide'), field('超时（秒）', timeout), field('最大输出令牌数', maxTokens), field('温度参数', temperature),
+    tools[0],
     field('工具调用验证', tag(selected?.capabilities?.tools_verified ? '已验证' : (selected?.capabilities?.tools ? '需连接测试' : '不适用'), selected?.capabilities?.tools_verified ? 'green' : 'yellow')),
     vision[0],
-    h('div', { class: 'form-footer wide' }, [button('保存模型', async () => {
-      if ((!selected || baseUrlChanged) && !baseUrl.value.trim()) throw new Error('请填写完整的模型 Base URL；服务端不会回传自定义端点路径');
-      const path = selected ? `/models/${encodeURIComponent(selected.id)}` : '/models';
-      const body = { label: label.value.trim(), protocol: 'openai_chat_completions', model_id: modelId.value.trim(), timeout_secs: Number(timeout.value), max_tokens: Number(maxTokens.value), temperature: Number(temperature.value), capabilities: { tools: tools[1].checked, vision: vision[1].checked }, api_key: key.value };
-      if (baseUrlChanged) body.base_url = baseUrl.value.trim();
-      const saved = await api(path, { method: selected ? 'PUT' : 'POST', body: JSON.stringify(body) });
-      showToast('模型配置已保存'); state.modelDraftId = saved.id || selected?.id || ''; state.modelCreate = false; await render();
-    }, 'primary'), !state.modelCreate ? button('新增配置', () => { state.modelDraftId = ''; state.modelCreate = true; return render(); }) : (profiles.length ? button('取消新增', () => { state.modelDraftId = ''; state.modelCreate = false; return render(); }) : null), selected ? button('激活', async () => {
+    h('div', { class: 'form-footer wide' }, [button('保存模型', saveModelProfile, 'primary'), !state.modelCreate ? button('新增配置', () => { state.modelDraftId = ''; state.modelCreate = true; return render(); }) : (profiles.length ? button('取消新增', () => { delete state.modelDrafts.__new__; state.modelDraftId = ''; state.modelCreate = false; return render(); }) : null), selected ? button('激活', async () => {
       await api('/models/active', { method: 'PUT', body: JSON.stringify({ profile_id: selected.id }) }); showToast('已切换活动模型'); await render();
     }) : null, selected ? button('测试连接', async () => {
       const result = await api('/models/test', { method: 'POST', body: JSON.stringify({ profile_id: selected.id }) });
       if (result.ok) {
         showToast(`连接成功 · ${result.latency_ms} ms · ${result.model}${selected.capabilities?.tools ? (result.tools_verified ? ' · 工具调用已验证' : ' · 工具调用未验证') : ''}`);
       } else {
-        showToast(`连接失败 · ${result.error_class || '未知错误'} · ${result.model || selected.model_id}`);
+        showToast(`连接失败 · ${modelErrorLabel(result.error_class)} · ${result.model || selected.model_id}`);
       }
       await render();
-    }) : null, selected ? button('删除配置', async () => {
-      if (!confirm('删除此模型配置？当前活动配置不能删除。')) return;
-      await api(`/models/${encodeURIComponent(selected.id)}`, { method: 'DELETE' }); state.modelDraftId = ''; state.modelCreate = false; await render();
-    }, 'danger') : null])
+    }) : null, selected ? button('删除配置', () => deleteModelProfile(selected), 'danger') : null])
   ]);
   const rows = profiles.map(profile => {
     const activeStatus = data.active_runtime_ready ? '活动中' : '活动配置不可用';
-    return [profile.label, profile.model_id, profile.endpoint_host || '未返回端点主机', profile.key_configured ? '已配置' : '未就绪', profile.capabilities?.tools ? (profile.capabilities.tools_verified ? '已验证' : '未验证') : '不支持', profile.id === data.active_profile_id ? activeStatus : '待用'];
+    const actions = h('td', { class: 'row-actions' }, [
+      button('编辑', () => { state.modelDraftId = profile.id; state.modelCreate = false; return render(); }),
+      button('删除', () => deleteModelProfile(profile), 'danger')
+    ]);
+    return h('tr', {}, [
+      td(profile.label), td(profile.model_id), td(profile.endpoint_host || '未返回端点主机'),
+      td(profile.key_configured ? '已配置' : '未就绪'),
+      td(profile.capabilities?.tools ? (profile.capabilities.tools_verified ? '已验证' : '未验证') : '不支持'),
+      td(profile.id === data.active_profile_id ? activeStatus : '待用'), actions
+    ]);
   });
   content.append(
-    heading('模型配置', '首版支持 OpenAI Chat Completions 兼容端点；每次请求使用当时的活动 profile'),
+    heading('模型配置', '支持兼容 OpenAI 聊天补全接口的服务；每次请求使用当前活动模型'),
     section('当前模型', notice(data.active_runtime_ready ? 'check' : 'circle-help', active ? (data.active_runtime_ready ? `${active.label} · ${active.model_id} 已载入。可使用连接测试确认服务是否响应。` : `${active.label} 尚未载入，检查端点、密钥后重新激活。`) : '尚无活动模型。保存配置后测试连接，再激活要使用的模型。')),
     section('配置模型', [field('厂商预设', provider), form,
-      notice('shield-check', '模型端点仅支持公网 HTTPS。通过面板录入的 API Key 由服务端单独保存，数据库只保留引用。'),
-      notice('circle-help', '聊天上下文、相关记忆、检索到的知识和群学习抽取所用的问答文本会发给当前模型服务商。请使用可信的服务，并确认其数据处理政策。')]),
-    section('已保存配置', rows.length ? table(['名称', '模型', '主机', '密钥', '工具调用', '状态'], rows) : empty('尚无模型配置'))
+      notice('circle-help', '获取模型列表会请求上游的 GET /v1/models。接口基础地址可填写到 /v1，也可直接填写完整的 /v1/models 地址。'),
+      notice('shield-check', '模型接口仅支持公网 HTTPS。通过面板填写的 API Key 由服务端单独保存，数据库只保留密钥引用。'),
+      notice('circle-help', '聊天上下文、相关记忆、检索到的知识和群学习问答会发送给当前模型服务商。请确认服务商可信并了解其数据处理政策。')]),
+    section('已保存配置', rows.length ? table(['名称', '模型', '主机', '密钥', '工具调用', '状态', '操作'], rows) : empty('尚无模型配置'))
   );
 }
 
@@ -1326,6 +1441,7 @@ function wireShell() {
     sessionStorage.removeItem('aurabot-token');
     state.modelDraftId = '';
     state.modelCreate = false;
+    state.modelDrafts = Object.create(null);
     showLogin('');
   });
   $('#loginForm')?.addEventListener('submit', guarded(async event => {

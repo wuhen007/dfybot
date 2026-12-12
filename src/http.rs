@@ -233,6 +233,10 @@ pub fn router(engine: Engine, cfg: Arc<Config>, token: &str) -> Router {
             get(models).post(save_model.layer(axum::extract::DefaultBodyLimit::max(64 * 1024))),
         )
         .route(
+            "/api/models/catalog",
+            post(discover_models.layer(axum::extract::DefaultBodyLimit::max(16 * 1024))),
+        )
+        .route(
             "/api/models/{id}",
             put(update_model.layer(axum::extract::DefaultBodyLimit::max(64 * 1024)))
                 .delete(delete_model),

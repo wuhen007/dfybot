@@ -710,6 +710,15 @@ impl Store {
     pub fn delete_model_profile(&self, profile_id: &str) -> Result<bool> {
         let db = self.db();
         let tx = db.unchecked_transaction()?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM model_profiles WHERE id=?1)",
+            [profile_id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            tx.commit()?;
+            return Ok(false);
+        }
         let active: Option<String> = tx
             .query_row(
                 "SELECT active_profile_id FROM model_runtime_state WHERE id=1",
@@ -719,7 +728,10 @@ impl Store {
             .optional()?
             .flatten();
         if active.as_deref() == Some(profile_id) {
-            anyhow::bail!("the active model profile cannot be deleted");
+            tx.execute(
+                "UPDATE model_runtime_state SET active_profile_id=NULL,updated_at=?1 WHERE id=1",
+                [now()],
+            )?;
         }
         let removed = tx.execute("DELETE FROM model_profiles WHERE id=?1", [profile_id])? == 1;
         tx.commit()?;
@@ -5438,7 +5450,7 @@ mod tests {
     }
 
     #[test]
-    fn model_profiles_are_bounded_and_active_profile_cannot_be_deleted() {
+    fn model_profiles_are_bounded_and_deleting_active_profile_clears_selection() {
         let store = Store::open(Path::new(":memory:")).unwrap();
         let profile = |id: &str| StoredModelProfile {
             id: id.into(),
@@ -5461,9 +5473,10 @@ mod tests {
         }
         assert!(store.save_model_profile(&profile("overflow")).is_err());
         store.set_active_model_profile(Some("p0")).unwrap();
-        assert!(store.delete_model_profile("p0").is_err());
+        assert!(store.delete_model_profile("p0").unwrap());
+        assert_eq!(store.active_model_profile_id().unwrap(), None);
         assert!(store.delete_model_profile("p1").unwrap());
-        assert_eq!(store.model_profiles().unwrap().len(), 49);
+        assert_eq!(store.model_profiles().unwrap().len(), 48);
     }
 
     #[test]
