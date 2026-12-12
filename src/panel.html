@@ -6,6 +6,7 @@
   <meta name="color-scheme" content="dark light">
   <meta name="theme-color" content="#070b14" id="themeColor">
   <title>dfyBOT 管理面板</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%230e1630'/%3E%3Cpath d='M6 9h12v10H6zm6 0V5m-2 8h.1m3.9 0h.1' stroke='%237b9dff' stroke-width='2' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
   <script>
     try {
       var saved = localStorage.getItem('dfybot-theme');
@@ -27,6 +28,9 @@
         <button data-page="chats"><i data-icon="messages-square"></i><span>会话</span></button>
         <button data-page="persona"><i data-icon="contact-round"></i><span>人格</span></button>
         <button data-page="memory"><i data-icon="brain"></i><span>记忆</span></button>
+        <button data-page="models"><i data-icon="server"></i><span>模型</span></button>
+        <button data-page="knowledge"><i data-icon="database"></i><span>知识库</span></button>
+        <button data-page="official"><i data-icon="shield-check"></i><span>QQ群管理</span></button>
         <button data-page="stickers"><i data-icon="image"></i><span>表情包</span></button>
         <button data-page="voice"><i data-icon="audio-lines"></i><span>语音</span></button>
         <button data-page="proactive"><i data-icon="alarm-clock"></i><span>主动搭话</span></button>
@@ -39,7 +43,7 @@
     <main class="main">
       <header class="top">
         <div class="top-left">
-          <button class="icon mobile" id="menu" type="button" title="打开导航" aria-label="打开导航" aria-expanded="false"><i data-icon="menu"></i></button>
+          <button class="icon mobile" id="menu" type="button" title="打开导航" aria-label="打开导航" aria-controls="sidebar" aria-expanded="false"><i data-icon="menu"></i></button>
           <button class="icon mobile" id="refresh" type="button" title="刷新状态" aria-label="刷新状态"><i data-icon="refresh-cw"></i></button>
           <strong id="title">概览</strong>
           <span class="health"><span class="dot" id="dot"></span><span id="health">连接中</span></span>
@@ -48,7 +52,7 @@
         <div class="row-actions">
           <button class="icon" id="theme" type="button" title="切换主题" aria-label="切换主题"><i data-icon="sun"></i></button>
           <button id="dry" type="button" title="试运行只记日志，不发送消息"><i data-icon="flask-conical"></i><span class="button-label">试运行</span></button>
-          <button id="toggle" class="primary" type="button"><i data-icon="play"></i><span class="button-label">启动</span></button>
+          <button id="toggle" class="primary" type="button" aria-label="启动"><i data-icon="play"></i><span class="button-label">启动</span></button>
           <button class="icon mobile" id="logout" type="button" title="退出登录" aria-label="退出登录"><i data-icon="log-out"></i></button>
         </div>
       </header>

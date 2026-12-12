@@ -1,5 +1,7 @@
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::time::Instant;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -48,10 +50,80 @@ pub struct Event {
     pub proactive: bool,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum GroupEventKind {
+    GroupMessageCreate,
+    GroupAtMessageCreate,
+}
+
+impl GroupEventKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GroupMessageCreate => "GROUP_MESSAGE_CREATE",
+            Self::GroupAtMessageCreate => "GROUP_AT_MESSAGE_CREATE",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupRole {
+    Member,
+    Admin,
+    Owner,
+    Unknown,
+}
+
+impl GroupRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Member => "member",
+            Self::Admin => "admin",
+            Self::Owner => "owner",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OfficialConnectionState {
+    #[default]
+    Unknown,
+    Disabled,
+    Connecting,
+    Connected,
+    Disconnected,
+    WebhookObserved,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OfficialGroupEvent {
+    pub message_id: String,
+    pub dispatch_sequence: Option<u64>,
+    pub event_kind: GroupEventKind,
+    pub group_openid: String,
+    pub member_openid: String,
+    pub role: GroupRole,
+    pub timestamp: i64,
+    #[serde(skip)]
+    pub(crate) timing: Option<OfficialGroupTiming>,
+    pub text: String,
+    pub mentions_bot: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OfficialGroupTiming {
+    /// Full precision of the authenticated QQ payload, for answer provenance.
+    pub sent_at: DateTime<Utc>,
+    /// Local monotonic time recorded before any dispatch or ingress queue.
+    pub received_at: Instant,
+}
+
 impl Event {
     pub fn session(&self) -> String {
-        // IDs remain opaque; official openids must never be equated to QQ numbers.
-        serde_json::to_string(&(&self.channel, &self.scene, &self.target)).unwrap_or_default()
+        session_key(&self.channel, &self.scene, &self.target)
     }
 
     pub fn shard(&self, workers: usize) -> usize {
@@ -62,6 +134,11 @@ impl Event {
     pub fn is_private(&self) -> bool {
         matches!(self.scene, Scene::Private | Scene::GuildDm)
     }
+}
+
+pub fn session_key(channel: &Channel, scene: &Scene, target: &str) -> String {
+    // IDs remain opaque; official openids must never be equated to QQ numbers.
+    serde_json::to_string(&(channel, scene, target)).unwrap_or_default()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

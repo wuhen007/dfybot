@@ -17,15 +17,19 @@ dfyBOT is a standalone, single-process QQ companion server written in Rust. It d
 | Stickers | Received stickers are collected automatically; they can be searched, sent and counted |
 | Long-term memory | Facts, profiles, experience and speaking style; search, edit, JSON import/export |
 | Automatic private-chat memory | A bounded background extraction after replies, with sensitive-content filtering |
+| Model profiles | OpenAI Chat Completions-compatible profiles, hot activation and write-only API key rotation |
+| Knowledge and RAG | Separate approved knowledge with explicit group/shared scopes and bounded lexical retrieval |
+| QQ group learning | Optional learning from official full-message events, with same-group owner preview and approval |
+| QQ group moderation | Explicit in-group commands with role checks, confirmation and audit; panel views are read-only |
 | Proactive chat | Owner private conversations on an allowlist only; awake hours, rotating goals, daily goodnight |
 | Permissions | Owner list, session allowlist, group reply policy, memory write permission |
-| Management panel | Web panel with nine pages and a dark/light theme switch |
+| Management panel | Web panel with twelve pages, including model, knowledge and QQ group views, plus a dark/light theme switch |
 | Data maintenance | SQLite in WAL mode, database backup and restore, expired-data cleanup |
 | Desktop pet | Optional separate process that only reads aggregate owner-session mood and activity |
 
 ## Quick start
 
-Install Rust (stable) and a C/C++ linker for your platform. OneBot voice output additionally needs `ffmpeg` and a SILK encoder.
+Install Rust (stable) and a C/C++ linker for your platform. Sending voice through OneBot or official QQ C2C private chat additionally needs `ffmpeg` and a SILK encoder.
 
 ```powershell
 cargo test
@@ -55,13 +59,51 @@ The panel is a dependency-free single-page app: no CDN, fonts or script librarie
 | Sessions | Session list and transcripts; apply a persona, interrupt a reply, inject a message, clear a session |
 | Personas | Create, edit and save persona cards; choose the default persona |
 | Memory | Add, search, edit and delete memories; JSON import and export |
+| Models | Create, edit, test, activate and delete compatible model profiles; API keys are write-only |
+| Knowledge | Search, add, edit, disable, delete and scope entries; bounded JSON import/export |
+| QQ groups | Read observed group status, pending/closed candidates, join requests and moderation audit; edit pending candidates and delete candidates in any status and erase learning provenance |
 | Stickers | Preview, edit name and tags, delete |
 | Voice | Voice-reply switch; ASR/TTS models and voice are read-only here |
 | Proactive | Master switch, awake hours, minimum interval, time zone, goals, owner private allowlist, goodnight |
 | Permissions | Group reply policy, voice replies, proactive chat, dry-run switch |
 | System | Export a database backup, restore a backup, clean expired data, activity log |
 
-The panel does not change server configuration. Model, channel and voice service URLs and keys, as well as the owner list, session allowlist and memory write permission, are configured through `config.toml` or environment variables only.
+The Models page stores model profiles and can write or rotate an API key, but never reads a saved key back. New keys are stored separately under `data/secrets/`; back up that directory separately from SQLite if you need to preserve panel-managed credentials. At startup, the service imports and activates `legacy-default` only if the database has no model profiles and the legacy `[model]` setting `name` is not blank. The imported profile uses the environment variable named by `api_key_env`. If a profile already exists, changing the legacy settings does not overwrite it. QQ credentials, voice service settings, the owner list, session allowlist and memory write permission remain in `config.toml` or environment variables. On Unix, the secret directory uses mode `0700` and key files use `0600`. On Windows, a protected DACL grants access to the service account. Saving a key fails closed if permissions cannot be established and verified.
+
+Model profiles use the OpenAI Chat Completions-compatible protocol. Provider presets supply common base URLs only; they do not imply support for a provider's native protocol. Model endpoints must use public HTTPS. URLs with credentials, query strings or fragments are rejected, redirects are disabled, and DNS results are checked before a new connection. Local and private model endpoints are not supported by this policy. To avoid returning proxy paths, the model API returns only a provider identifier and endpoint host; a provider preset is identified only when the full saved URL matches its canonical URL. When editing a custom endpoint, leave Base URL blank to retain the saved URL, or enter its complete address to change it. Changing providers while leaving API Key blank reuses the saved key and sends it to the new endpoint, so confirm that the key belongs there or supply the replacement key in the same edit.
+
+The Knowledge page manages a store separate from personal memories. A group-scoped entry is visible only to that official QQ group; entries explicitly promoted to `shared` are visible to all groups and private chats. Only approved entries are retrieved, with a maximum of five entries and 3,000 Unicode characters injected into one prompt. Review scope and source before exporting or promoting content.
+
+A JSON import accepts up to 10 MiB and 5,000 entries. After trimming whitespace, each question must contain 1–1,000 Unicode characters and each answer 1–4,000. The entire batch is rejected if any entry is invalid, a normalized question is duplicated within the same scope, or the import would exceed capacity (5,000 entries per scope and 20,000 overall). Imports never overwrite existing entries.
+
+The panel exports the selected scope (up to 5,000 entries); the export API can include all scopes (up to 20,000 entries). Both reject JSON output over 10 MiB without returning a partial file. A single-scope export can be imported back into that scope if the destination has capacity and no conflicting entries. An all-scopes export with more than 5,000 entries needs to be split into import batches. For a full database backup or data that exceeds the JSON export limit, use the SQLite backup on the System page.
+
+The QQ Groups page only displays groups already observed by the service, their learning/moderation switches, candidates and moderation audit. It also reads join requests when QQ grants the capability, allows editing pending candidates, deleting candidates in any status, and a separately confirmed learning-source erasure action. Deleting an approved candidate preserves its approved knowledge and provenance links. The panel cannot issue QQ group actions or approve/reject learning candidates. Group learning is off by default and enabled by that group's actual owner through `/dfybot` commands. Full-message observation requires the official event to be delivered; ordinary observed text stays in bounded process memory for at most ten minutes and is discarded on restart. A generated candidate stores only bounded question/answer text and source identifiers. Pending candidates expire after 30 days; after reaching an approved, rejected or expired state, their question/answer and member details are retained for 90 days and then purged. The panel can delete a candidate in any status. The owner must preview the final text in the group and confirm there; previews are split into at most five message segments, and panel users cannot approve candidates. Editing a pending candidate increments its version and invalidates any previously issued owner preview confirmation. Approved knowledge remains group-scoped by default; an administrator may explicitly promote it to shared. Candidate deletion preserves approved knowledge and its source links until the corresponding learning-source erasure is requested.
+
+All model calls, including ordinary conversation, receive only the configured message context and relevant retrieved knowledge for that session. A short-lived learning extraction may also send the bounded question and observed answer text to the active model provider. Select a provider preset or enter a custom OpenAI-compatible Base URL and model profile, save its API key, test it, then activate it on the Models page. Presets cover OpenAI, DeepSeek, Qwen, Zhipu, Kimi, SiliconFlow and OpenRouter; they supply common endpoints, while you choose the model name supported by the provider.
+
+QQ management commands require a trusted official group event and per-action role checks. Dangerous actions require a second command from the same operator. Platform permissions and allowlisted API availability still apply. Join requests are read manually in pages of at most 50 entries, with one read every ten seconds per group and panel admin token. Permission denials and unavailable allowlisted endpoints show their platform error code and use the server's capability-cache window to suppress duplicate requests; connection and other transient failures remain unknown rather than being presented as confirmed permission states. Only groups and actions the service has seen are shown; the panel does not accept an operator ID or proxy write actions.
+
+The QQ role requirements for in-group actions are:
+
+| Action | Group owner | Group admin | Regular member |
+| --- | --- | --- | --- |
+| Read join requests | Allowed | Allowed | Denied |
+| Recall a message within the 2-minute window | Allowed | Allowed | Denied |
+| Mute or unmute an ordinary member | Allowed | Allowed | Denied |
+| Approve a join request | Allowed | Allowed | Denied |
+| Reject a join request | Allowed | Denied | Denied |
+| Remove a member | Allowed | Denied | Denied |
+| Toggle group moderation or learning | Allowed | Denied | Denied |
+| List, preview, approve or reject learning candidates | Allowed | Denied | Denied |
+
+These are operator-role checks; QQ separately enforces the bot's own platform permissions and API availability. Unknown or missing role evidence is denied.
+
+Before enabling learning, tell group members that official full-message events may be used to collect short-lived context and propose question/answer candidates for owner review. Explain the group-only knowledge scope and the administrator's learning-data deletion path. The product does not persist the ordinary observation buffer; a candidate is persisted only after extraction. The QQ platform's group authorization is required before the service can receive full-message events.
+
+Connection testing uses a minimal prompt that contains no chat history. A successful check means the configured endpoint accepted the compatible request; profiles declaring tool support also report whether a tool-call request was verified. Unknown-answer learning requires tool support and successful tool verification. The result reports success, latency, model, a bounded error class and tool verification state, never the key, provider error body or prompt. It does not prove vision support or validate a live QQ conversation.
+
+For learning-data erasure, enter the group OpenID and the member OpenID that appeared as a questioner or answerer, then confirm the separate action. The deletion counts cover candidates, derived knowledge and source links in that group. It does not remove chat transcripts, personal memories, general traces or moderation audit. Join-request viewing is read-only, limited to 50 entries per page and only available when the bot has the corresponding platform capability; approval or rejection remains an explicit in-group command.
 
 ## Channels
 
@@ -85,7 +127,32 @@ Create an official QQ bot and configure `official.app_id`, `official.secret_env`
 - Webhook: set `official.transport = "webhook"`, point the platform callback URL at `https://your-domain/official/webhook` and forward that path to dfyBOT. The adapter handles URL verification and verifies Ed25519 signatures before queueing events.
 - WebSocket: set `official.transport = "websocket"`; dfyBOT opens the official Gateway connection and reconnects after network failures. This only requires outbound network access.
 
-Official account IDs are opaque platform identifiers, kept separate from OneBot QQ numbers. Official voice replies require `voice.tts_format = "opus"`; media uploads are implemented for group and C2C private replies, and other scenes fall back to text.
+Official account IDs are opaque platform identifiers, kept separate from OneBot QQ numbers. QQ OpenAPI uses `https://api.bot.qq.com`, and [access tokens](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/access-token.html) come from `https://api.bot.qq.com/app/getAppAccessToken`. At load time, dfyBOT migrates the exact legacy `official.base_url` (`https://api.sgroup.qq.com`) and `official.token_url` (`https://bots.qq.com/app/getAppAccessToken`), also accepting a single trailing slash on either legacy value. Custom QQ API and token endpoints are rejected.
+
+- **Receive voice:** use QQ's `asr_refer_text` when available. Otherwise, the configured ASR service can transcribe audio from `voice_wav_url` if the HTTPS media host is in `voice.media_hosts` and the download fits `voice.max_bytes`.
+- **Send voice to a group:** set `voice.tts_format` to `"mp3"` or `"wav"` for direct upload. The [QQ group upload API](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_files.post.html) does not list Opus for voice uploads. If voice cannot be sent, dfyBOT falls back to text.
+- **Send voice in C2C private chat:** the [QQ C2C upload API](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_files.post.html) accepts SILK. Configure `ffmpeg` and `voice.silk_encoder` to convert TTS output, as for OneBot; without working conversion, dfyBOT replies in text. Other official chat scenes use text replies.
+
+For [group replies](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages.post.html), dfyBOT uses at most five replies per source message, the standard QQ quota. [Ordinary C2C replies](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages.post.html) have a quota of four. Each text or media message consumes one reply. QQ source message IDs expire after 60 minutes; dfyBOT's `official.reply_window_secs` can impose a shorter window.
+
+Normal official QQ replies default to the locally configured `official.reply_window_secs = 240` seconds (configurable from 30 through 3600 seconds). Learning candidate notifications use the original group message as their reply source and can therefore use QQ's full 3600-second platform window, subject to the shared five-reply group quota and the locally tracked reply count. Owner candidate previews are split into no more than five message segments.
+
+Active replies and each moderation action require their respective QQ platform permissions. For example, recalling a message from another member requires the bot to have the necessary group management permission. Some read APIs are allowlisted; when QQ denies access, it must grant the required capability before the bot can use the API.
+
+#### Enable group learning and review knowledge
+
+Authorize full message delivery for the group in QQ, make sure the bot receives the corresponding official events, and verify tool calling for the active model on the Models page. Group learning is off by default. The group owner sends the following commands in the same QQ group, and dfyBOT must be able to verify their owner role from the official QQ event.
+
+1. Send `/dfybot 学习 开启`. When a member mentions the bot with a question it cannot answer, the bot tries to extract a candidate question and answer from subsequent replies.
+2. Send `/dfybot 知识待审` to find the candidate ID.
+3. Send `/dfybot 知识预览 <candidate-id>`. The bot shows the complete question and answer, followed by a one-time confirmation code valid for **five minutes**.
+4. In the original group, send `/dfybot 知识确认 <candidate-id> <code>` to save the answer, or `/dfybot 知识拒绝 <candidate-id> <code>` to reject it. Preview again if someone edits the candidate in the panel or the code expires.
+
+#### Enable group moderation
+
+Group moderation has its own switch. The group owner sends `/dfybot 群管 开启` in the target group, then `/dfybot help` for the command list. Muting, removing a member, or deciding a join request first requires a proposal. The same operator then sends `/dfybot 确认 <code>` in the same group within two minutes.
+
+By default, each group has a budget of ten write commands per rolling hour, and the same operator must wait at least five seconds between write commands. A proposal and its confirmation each use one slot. Plan for at most five two-step actions per group per hour when both steps occur in that hour, and fewer if other write commands use the same budget.
 
 ### Voice services
 
@@ -96,11 +163,14 @@ ASR and TTS use OpenAI-compatible endpoints configured through `voice.base_url`,
 - Keep `chat.enabled = false` and `chat.dry_run = true` until the model, channels, reply style and permissions are checked in the panel.
 - Set `chat.owners` to stable platform user IDs before enabling owner commands. OneBot uses QQ numbers; the official bot uses the platform OpenID. When `chat.allowed_sessions` is non-empty, only those sessions are processed.
 - Owner private-chat commands: `/status`, `/silent`, `/active`, `/persona <name>`, `/remember <text>`, `/forget`. `/status` and `/active` still work while replies are disabled.
-- `chat.group_mode` accepts `mention` (default), `keyword` and `all`; `keyword` works with `chat.group_keywords`. Each sender is rate limited by `chat.cooldown_secs`, group messages are merged by `chat.group_debounce_ms`, and duplicate events are dropped.
+- For ordinary OneBot group chat, `chat.group_mode` accepts `mention` (default), `keyword` and `all`; `keyword` works with `chat.group_keywords`. Ordinary chat in official QQ groups only triggers when a message @mentions the bot, regardless of `chat.group_mode`. Each sender is rate limited by `chat.cooldown_secs`, group messages are merged by `chat.group_debounce_ms`, and duplicate events are dropped.
 - Memory writes are governed by `chat.memory_permission` (`off`, `owner_private`, `everyone`). Shared memories written from an owner private chat under `owner_private` are visible only in owner private chats.
 - History, memory and sessions are scoped to a channel and conversation. Context length, input and reply length, queue capacity, retention days and memory size are all bounded, and SQLite uses WAL.
-- Expired-data cleanup is manual: the "Clean expired data" button on the System page deletes history older than `server.retention_days`.
-- The model can search conversation memories and stickers, and save memories when `chat.memory_permission` allows it. The server does not execute model-supplied shell commands, arbitrary HTTP requests or downloaded plugins.
+- To clean up chat history manually, use the "Clean expired data" button on the System page. It deletes history older than `server.retention_days`.
+- The model can search personal memories, approved knowledge and stickers, and save personal memories when `chat.memory_permission` allows it. Group learning is separate from private-chat memory and never approves model-extracted answers automatically. The server does not execute model-supplied shell commands, arbitrary HTTP requests or downloaded plugins.
+- QQ full-message access is a platform capability that the group owner must authorize. Group knowledge remains within its group scope until an explicit management action promotes it to shared. Member erasure is limited to learning data; it does not touch chat history, personal memories or moderation audits. Moderation audit records are retained for 365 days and expired records are pruned in daily batches.
+- SQLite backup contains profile metadata and database records, but not files under `data/secrets/`. Back up and restore that directory separately with appropriately restricted permissions. After restore, a profile whose secret reference has no matching file is treated as unconfigured; re-enter its API key before activation. Legacy `env:<name>` references still depend on the corresponding environment variable being present.
+- Database open and restore apply versioned migrations. Before upgrading, keep a copy of both the database and any required secret files. To roll back, stop the service, restore the pre-upgrade database and its matching secrets, then run the prior binary. Do not point an older binary at a database already migrated by a newer release.
 - Do not expose the management API on an unprotected public interface.
 
 ## Optional desktop pet
@@ -118,9 +188,9 @@ Loopback addresses may use HTTP; remote server URLs require HTTPS.
 
 ## Verification and limits
 
-Run `cargo fmt --check`, `cargo test` and `cargo build --release` to verify the server. The desktop pet is built separately with the command above.
+Local verification of these features passed: formatting checks, the Rust test suite, the release server build and browser smoke tests against a temporary SQLite database. The browser checks covered sign-in, group pagination and audit display, join-request cooldown and cache behavior using mocked responses, and a single-scope knowledge export/import through the local management API. The desktop pet is built and verified separately.
 
-End-to-end validation needs real credentials and a QQ sandbox for each platform; official scenes and media paths still have to be verified against the permissions actually granted. OneBot voice output has to be tested together with a local SILK encoder.
+Live QQ testing is still pending. A configured QQ sandbox bot is needed to verify Gateway/Webhook delivery, owner roles, authorization for full group messages, message and media delivery, and access to each moderation API. OneBot and official QQ C2C voice output also need validation with a local SILK encoder. Local and simulated tests do not establish which capabilities QQ has granted to a bot account.
 
 The project is still under development and is not fully validated for production use.
 

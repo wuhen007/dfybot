@@ -61,6 +61,7 @@ const iconMarkup = {
 };
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
+const panelJoinRequestCooldownSecs = 10;
 function svgIcon(name, className = '') {
   const paths = iconMarkup[name];
   if (!paths) return null;
@@ -91,10 +92,27 @@ const state = {
   data: {},
   page: 'overview',
   session: '',
-  personas: {}
+  personas: {},
+  modelDraftId: '',
+  modelCreate: false,
+  knowledgeFilter: { scope: 'shared', group: '', q: '', status: '', offset: 0 },
+  officialGroup: '',
+  officialGroupsCursor: '',
+  officialGroupsHistory: [],
+  officialCandidateStatus: 'pending',
+  officialCandidateOffset: 0,
+  officialJoinCursor: '',
+  officialJoinData: null,
+  officialJoinLastReadAt: Object.create(null),
+  officialJoinRetryAfterUntil: Object.create(null),
+  officialJoinLoading: false,
+  officialJoinGeneration: 0,
+  officialJoinRefreshTimer: null,
+  officialJoinUpdate: null
 };
 const pageNames = {
   overview: '概览', chats: '会话', persona: '人格', memory: '记忆',
+  models: '模型', knowledge: '知识库', official: 'QQ群管理',
   stickers: '表情包', voice: '语音', proactive: '主动搭话',
   permissions: '权限', system: '系统'
 };
@@ -200,6 +218,16 @@ function table(headers, rows) {
   });
   return h('div', { class: 'table-wrap' }, [h('table', {}, [h('thead', {}, [header]), body])]);
 }
+function pageControls(offset, count, size, hasNext, onPage) {
+  if (!offset && !hasNext) return null;
+  const prev = button('上一页', () => onPage(Math.max(0, offset - size)), 'page-previous', 'chevron-right');
+  prev.disabled = offset === 0;
+  return h('nav', { class: 'row-actions list-pagination', 'aria-label': '列表分页' }, [
+    prev,
+    h('span', { class: 'sub', text: count ? `${offset + 1}–${offset + count}` : '空页' }),
+    hasNext ? button('下一页', () => onPage(offset + size), '', 'chevron-right') : null
+  ]);
+}
 function td(value, className = '') { return h('td', { class: className, text: value }); }
 function tag(label, tone = '') { return h('span', { class: `tag ${tone}`.trim(), text: label }); }
 function empty(title, detail = '') {
@@ -218,14 +246,44 @@ function traceList(logs, fallback) {
   ])));
 }
 function fmt(timestamp) { return new Date((timestamp || 0) * 1000).toLocaleString(); }
+function groupCapabilityFresh(capabilities, ttlSecs) {
+  const checkedAt = Number(capabilities?.checked_at);
+  const age = Math.floor(Date.now() / 1000) - checkedAt;
+  return Number.isFinite(checkedAt) && age >= 0 && age < ttlSecs;
+}
+function officialJoinCooldownMs(group) {
+  const expiresAt = (state.officialJoinLastReadAt[group] || 0) + panelJoinRequestCooldownSecs * 1000;
+  const retryAfterUntil = state.officialJoinRetryAfterUntil[group] || 0;
+  return Math.max(0, Math.max(expiresAt, retryAfterUntil) - Date.now());
+}
+function resetJoinRequestState() {
+  clearTimeout(state.officialJoinRefreshTimer);
+  state.officialJoinRefreshTimer = null;
+  state.officialJoinCursor = '';
+  state.officialJoinData = null;
+  state.officialJoinLoading = false;
+  state.officialJoinGeneration++;
+  state.officialJoinUpdate = null;
+}
 
 /* 外壳 */
 function setNavOpen(open) {
+  const menu = $('#menu');
+  const restoreFocus = document.body.classList.contains('nav-open') && $('#sidebar')?.contains(document.activeElement);
   document.body.classList.toggle('nav-open', open);
-  $('#menu')?.setAttribute('aria-expanded', String(open));
+  const label = open ? '关闭导航' : '打开导航';
+  menu?.setAttribute('aria-expanded', String(open));
+  menu?.setAttribute('aria-label', label);
+  menu?.setAttribute('title', label);
   $('#navBackdrop')?.classList.toggle('hidden', !open);
+  if (open) $('#nav button.active')?.focus();
+  else if (restoreFocus) menu?.focus();
 }
 function showLogin(message = '') {
+  resetJoinRequestState();
+  setNavOpen(false);
+  $('#health').textContent = '未连接';
+  $('#dot').className = 'dot';
   $('#login')?.classList.remove('hidden');
   $('#loginError').textContent = message;
   $('#token').value = state.token;
@@ -236,7 +294,9 @@ function updateStatus() {
   $('#dot').className = `dot ${enabled ? 'on' : ''}`.trim();
   $('#health').textContent = enabled ? (dryRun ? '试运行中' : '运行中') : '已暂停';
   const toggleButton = $('#toggle');
-  toggleButton.replaceChildren(icon(enabled ? 'pause' : 'play'), h('span', { class: 'button-label', text: enabled ? '暂停' : '启动' }));
+  const toggleLabel = enabled ? '暂停' : '启动';
+  toggleButton.setAttribute('aria-label', toggleLabel);
+  toggleButton.replaceChildren(icon(enabled ? 'pause' : 'play'), h('span', { class: 'button-label', text: toggleLabel }));
   toggleButton.classList.toggle('primary', !enabled);
   $('#dry').classList.toggle('primary', !!dryRun);
   $('#lastSync').textContent = `更新于 ${new Date().toLocaleTimeString()}`;
@@ -244,7 +304,8 @@ function updateStatus() {
 }
 
 /* 数据 */
-async function api(path, options = {}) {
+async function api(path, { asBlob = false, ...options } = {}) {
+  if (!state.token) throw new Error('请先输入管理令牌并连接');
   const headers = {
     Authorization: `Bearer ${state.token}`,
     ...(options.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
@@ -258,9 +319,21 @@ async function api(path, options = {}) {
   }
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
-    throw new Error(body.error || `请求失败 ${response.status}`);
+    const error = new Error(body.error || `请求失败 ${response.status}`);
+    error.status = response.status;
+    throw error;
   }
-  return response.headers.get('content-type')?.includes('json') ? response.json() : response.blob();
+  return !asBlob && response.headers.get('content-type')?.includes('json') ? response.json() : response.blob();
+}
+function decodePanelError(error) {
+  const match = error?.message?.match(/HTTP (\d{3}), code (\d+)/i);
+  if (!match) return error?.message || '';
+  const code = Number(match[2]);
+  const label = code === 11253 ? 'QQ API 白名单未开通'
+    : code === 40062003 ? 'QQ API 权限不足'
+      : code === 40103011 || code === 40103012 ? 'QQ API 权限尚未启用'
+        : code === 100001 ? 'QQ API 请求达到限流上限' : 'QQ 平台错误';
+  return `${label}（错误 ${code}）`;
 }
 async function saveSettings(patch) {
   const current = await api('/settings');
@@ -269,6 +342,7 @@ async function saveSettings(patch) {
   await refresh();
 }
 async function refresh({ quiet = false, preserveEditor = false } = {}) {
+  if (!state.token) return;
   try {
     state.data = await api('/status');
     updateStatus();
@@ -281,11 +355,21 @@ async function refresh({ quiet = false, preserveEditor = false } = {}) {
     else if (!quiet) reportError(error);
   }
 }
+let renderSeq = 0;
 async function render() {
+  const seq = ++renderSeq;
+  const token = state.token;
   const content = $('#content');
   $('#title').textContent = pageNames[state.page] || pageNames.overview;
-  content.replaceChildren();
-  await (views[state.page] || overview)(content);
+  const next = document.createDocumentFragment();
+  try {
+    await (views[state.page] || overview)(next);
+  } catch (error) {
+    if (seq === renderSeq && token === state.token) throw error;
+    return;
+  }
+  if (seq !== renderSeq || token !== state.token) return;
+  content.replaceChildren(next);
   hydrateIcons(content);
 }
 function go(nextPage) {
@@ -519,6 +603,531 @@ async function memory(content) {
   await loadMemories();
 }
 
+function knowledgeScopeLabel(scope) {
+  return scope?.kind === 'shared' ? '共享' : `群 ${scope?.group_openid || ''}`;
+}
+function parseKnowledgeScope(value) {
+  return value === 'shared' ? { kind: 'shared' } : { kind: 'group', group_openid: value.slice(6) };
+}
+async function knowledge(content) {
+  const filter = state.knowledgeFilter;
+  const scope = select([['shared', '共享知识'], ['group:', '指定 QQ 群']], filter.scope);
+  scope.setAttribute('aria-label', '知识作用域');
+  const groupId = input(filter.group, { maxlength: 256, placeholder: '群 OpenID（群知识检索/录入时必填）', 'aria-label': '群 OpenID' });
+  const search = input(filter.q, { maxlength: 256, placeholder: '搜索问题与答案', 'aria-label': '搜索知识库' });
+  const status = select([['', '所有状态'], ['approved', '已启用'], ['disabled', '已停用']], filter.status);
+  status.setAttribute('aria-label', '知识状态');
+  const question = input('', { maxlength: 1000, placeholder: '用户可能提出的问题' });
+  const answer = h('textarea', { maxlength: 4000, placeholder: '已确认的答案' });
+  const file = input('', { type: 'file', accept: 'application/json,.json' });
+  const results = h('div', { class: 'memory-list' });
+  const pageSize = 50;
+  let loadSeq = 0;
+  const scopeValue = () => scope.value === 'shared' ? 'shared' : `group:${groupId.value.trim()}`;
+  function requireScope() {
+    const value = scopeValue();
+    if (value === 'group:') throw new Error('群知识需要填写群 OpenID');
+    return value;
+  }
+  async function loadKnowledge(offset = filter.offset) {
+    const seq = ++loadSeq;
+    Object.assign(filter, { scope: scope.value, group: groupId.value, q: search.value, status: status.value, offset });
+    const value = scopeValue();
+    if (value === 'group:') {
+      results.replaceChildren(empty('请输入群 OpenID 后搜索'));
+      return;
+    }
+    const params = new URLSearchParams({ scope: value, q: filter.q, limit: String(pageSize + 1), offset: String(offset) });
+    if (filter.status) params.set('status', filter.status);
+    const page = await api(`/knowledge?${params}`);
+    if (seq !== loadSeq) return;
+    const entries = page.slice(0, pageSize);
+    const hasNext = page.length > pageSize;
+    results.replaceChildren();
+    if (!entries.length) results.append(empty(offset ? '当前页没有匹配知识' : '暂无匹配知识'));
+    entries.forEach(entry => {
+      const copy = h('div', {}, [
+        h('strong', { text: `${knowledgeScopeLabel(entry.scope)} · ${entry.status === 'approved' ? '已批准' : '已停用'}` }),
+        h('p', { text: `问：${entry.question}` }), h('p', { text: `答：${entry.answer}` }),
+      h('div', { class: 'memory-meta sub', text: `更新于 ${fmt(entry.updated_at)}${entry.source_candidate_id ? ` · 来源候选 ${entry.source_candidate_id}` : ''}${entry.source_message_count ? ` · ${entry.source_message_count} 条来源消息` : ''}` })
+      ]);
+      const actions = h('div', { class: 'row-actions' });
+      actions.append(button('编辑', async () => {
+        const editQuestion = input(entry.question, { maxlength: 1000 });
+        const editAnswer = h('textarea', { maxlength: 4000 });
+        editAnswer.value = entry.answer;
+        const editor = h('div', { class: 'form' }, [field('问题', editQuestion), field('答案', editAnswer, 'wide')]);
+        copy.replaceChildren(editor);
+        actions.replaceChildren(button('保存修改', async () => {
+          await api(`/knowledge/${entry.id}`, { method: 'PUT', body: JSON.stringify({ question: editQuestion.value, answer: editAnswer.value }) });
+          await loadKnowledge();
+        }, 'primary'), button('取消', () => loadKnowledge()));
+      }), button(entry.status === 'approved' ? '停用' : '启用', async () => {
+        await api(`/knowledge/${entry.id}`, { method: 'PUT', body: JSON.stringify({ status: entry.status === 'approved' ? 'disabled' : 'approved' }) });
+        await loadKnowledge();
+      }), button('删除', async () => {
+        if (!confirm('永久删除该知识条目？')) return;
+        await api(`/knowledge/${entry.id}`, { method: 'DELETE' });
+        await loadKnowledge();
+      }, 'danger'));
+      if (entry.scope?.kind === 'group') actions.append(button('设为共享', async () => {
+        if (!confirm('所有群和私聊都能检索已启用的共享知识。如果来源于群学习，原有的来源关系仍会保留。确认设为共享？')) return;
+        await api(`/knowledge/${entry.id}/scope`, { method: 'POST', body: JSON.stringify({ scope: { kind: 'shared' }, confirm_shared: true }) });
+        showToast('范围已设为共享，可切换到共享知识查看');
+      await loadKnowledge(0);
+      }));
+      results.append(h('article', { class: 'memory' }, [copy, actions]));
+    });
+    const pagination = pageControls(offset, entries.length, pageSize, hasNext, loadKnowledge);
+    if (pagination) results.append(pagination);
+  }
+  const add = button('添加知识', async () => {
+    const value = requireScope();
+    if (!question.value.trim() || !answer.value.trim()) throw new Error('问题和答案不能为空');
+    await api('/knowledge', { method: 'POST', body: JSON.stringify({ question: question.value, answer: answer.value, scope: parseKnowledgeScope(value) }) });
+    question.value = ''; answer.value = '';
+    await loadKnowledge(0);
+    showToast('知识已添加');
+  }, 'primary');
+  const importButton = button('导入 JSON', async () => {
+    if (!file.files?.[0]) throw new Error('先选择知识库 JSON 文件');
+    if (file.files[0].size > 10 * 1024 * 1024) throw new Error('文件不能超过 10 MiB');
+    const raw = JSON.parse(await file.files[0].text());
+    const entries = Array.isArray(raw) ? raw : raw?.entries;
+    if (!Array.isArray(entries)) throw new Error('JSON 须为数组或包含 entries 数组');
+    if (!confirm(`将按文件中的范围导入 ${entries.length} 条知识。带有 shared 范围的已启用条目可被所有群和私聊检索。继续？`)) return;
+    const result = await api('/knowledge/import', { method: 'POST', body: JSON.stringify({ version: raw.version ?? 1, entries }) });
+    await loadKnowledge(0);
+    showToast(`已导入 ${result.imported ?? entries.length} 条知识`);
+  });
+  const exportButton = button('导出 JSON', async () => {
+    const blob = await api(`/knowledge/export?scope=${encodeURIComponent(requireScope())}`, { asBlob: true });
+    const url = URL.createObjectURL(blob);
+    h('a', { href: url, download: 'dfybot-knowledge.json' }).click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+  const resetAndLoad = guarded(() => loadKnowledge(0));
+  scope.addEventListener('change', resetAndLoad);
+  status.addEventListener('change', resetAndLoad);
+  groupId.addEventListener('change', resetAndLoad);
+  groupId.addEventListener('keydown', event => { if (event.key === 'Enter') resetAndLoad(event); });
+  search.addEventListener('keydown', event => { if (event.key === 'Enter') resetAndLoad(event); });
+  content.append(
+    heading('知识库与 RAG', '知识与个人长期记忆分开管理；只有已批准内容会提供给模型检索'),
+    section('检索范围', h('div', { class: 'row-actions memory-tools' }, [scope, groupId, search, status, button('搜索', resetAndLoad), exportButton, file, importButton])),
+    section('新增知识', h('div', { class: 'form' }, [field('问题', question), field('答案', answer, 'wide'), h('div', { class: 'form-footer' }, [add])])),
+    section('知识条目', results),
+    section('数据范围', notice('shield-check', '学习知识批准后默认留在来源群。设为共享后，所有群和私聊均可检索已启用的条目；成员学习数据清理仍能删除由该成员参与形成的知识。'))
+  );
+  await loadKnowledge();
+}
+
+async function models(content) {
+  const data = await api('/models');
+  const profiles = data.profiles || [];
+  const active = profiles.find(profile => profile.id === data.active_profile_id);
+  const selected = state.modelCreate ? undefined : (profiles.find(profile => profile.id === state.modelDraftId) || profiles.find(profile => profile.id === data.active_profile_id) || profiles[0]);
+  const id = input(selected?.id || '', { readOnly: true, placeholder: '保存后由服务端生成' });
+  const label = input(selected?.label || '', { maxlength: 100, placeholder: '例如：主模型' });
+  const presets = data.presets || [];
+  const openaiPreset = presets.find(preset => preset.id === 'openai') || presets[0];
+  const selectedPreset = selected && presets.find(preset => preset.id === selected.provider);
+  const baseUrl = input(selected ? '' : (openaiPreset?.base_url || ''), { type: 'url', maxlength: 2048, placeholder: selected ? '当前端点已保存且不会回显；留空保持，修改时填写完整 Base URL' : '例如：https://api.example.com/v1' });
+  let baseUrlChanged = !selected;
+  const modelId = input(selected?.model_id || '', { maxlength: 200, placeholder: '例如：gpt-4.1-mini' });
+  const timeout = input(selected?.timeout_secs || 30, { type: 'number', min: 5, max: 180 });
+  const maxTokens = input(selected?.max_tokens || 2048, { type: 'number', min: 1, max: 8192 });
+  const temperature = input(selected?.temperature ?? 0.7, { type: 'number', min: 0, max: 2, step: 0.1 });
+  const passwordType = ['pass', 'word'].join('');
+  const key = input('', { type: passwordType, autocomplete: `new-${passwordType}`, placeholder: selected?.key_configured ? '已配置；留空保持原密钥' : '只在此处写入，不会回显' });
+  const tools = toggle('声明支持工具调用', !!selected?.capabilities?.tools);
+  const vision = toggle('支持视觉输入', !!selected?.capabilities?.vision);
+  const provider = select([...(presets || []).map(preset => [preset.id, preset.label]), ['custom', '自定义兼容服务']], selected ? (selected.provider || 'custom') : (openaiPreset?.id || 'custom'));
+  const profileSelect = select([['', '选择模型配置…'], ...profiles.map(profile => [profile.id, `${profile.label}${profile.id === data.active_profile_id ? ' · 当前使用' : ''}`])], selected?.id || '');
+  const endpointWarning = h('div', { class: 'field wide' }, [notice('circle-help', '更换端点后，留空 API Key 会继续使用现有密钥，并发送给新端点。若服务商不同，请确认此密钥可用于新服务商，或同时填写新密钥。')]);
+  endpointWarning.classList.toggle('hidden', !selected);
+  const setBaseUrlChanged = changed => {
+    baseUrlChanged = changed;
+    endpointWarning.classList.toggle('hidden', !selected || !changed);
+  };
+  profileSelect.disabled = !profiles.length;
+  profileSelect.addEventListener('change', () => { state.modelCreate = false; state.modelDraftId = profileSelect.value; render().catch(reportError); });
+  provider.addEventListener('change', () => {
+    if (provider.value === 'custom') {
+      baseUrl.value = '';
+    } else {
+      baseUrl.value = presets.find(preset => preset.id === provider.value)?.base_url || '';
+    }
+    setBaseUrlChanged(!selected || provider.value !== selected.provider);
+  });
+  baseUrl.addEventListener('input', () => {
+    setBaseUrlChanged(!selected || baseUrl.value.trim() !== (selectedPreset?.base_url || ''));
+  });
+  const form = h('div', { class: 'form' }, [
+    field('已有配置', profileSelect), field('内部 ID', id), field('显示名称', label), field('兼容 API Base URL（HTTPS；编辑时留空保持原端点）', baseUrl, 'wide'),
+    field('模型 ID', modelId), field('超时（秒）', timeout), field('最大输出 token', maxTokens), field('Temperature', temperature),
+    field('API Key（写入后不可读取）', key, 'wide'), selected ? endpointWarning : null, tools[0],
+    field('工具调用验证', tag(selected?.capabilities?.tools_verified ? '已验证' : (selected?.capabilities?.tools ? '需连接测试' : '不适用'), selected?.capabilities?.tools_verified ? 'green' : 'yellow')),
+    vision[0],
+    h('div', { class: 'form-footer wide' }, [button('保存模型', async () => {
+      if ((!selected || baseUrlChanged) && !baseUrl.value.trim()) throw new Error('请填写完整的模型 Base URL；服务端不会回传自定义端点路径');
+      const path = selected ? `/models/${encodeURIComponent(selected.id)}` : '/models';
+      const body = { label: label.value.trim(), protocol: 'openai_chat_completions', model_id: modelId.value.trim(), timeout_secs: Number(timeout.value), max_tokens: Number(maxTokens.value), temperature: Number(temperature.value), capabilities: { tools: tools[1].checked, vision: vision[1].checked }, api_key: key.value };
+      if (baseUrlChanged) body.base_url = baseUrl.value.trim();
+      const saved = await api(path, { method: selected ? 'PUT' : 'POST', body: JSON.stringify(body) });
+      showToast('模型配置已保存'); state.modelDraftId = saved.id || selected?.id || ''; state.modelCreate = false; await render();
+    }, 'primary'), !state.modelCreate ? button('新增配置', () => { state.modelDraftId = ''; state.modelCreate = true; return render(); }) : (profiles.length ? button('取消新增', () => { state.modelDraftId = ''; state.modelCreate = false; return render(); }) : null), selected ? button('激活', async () => {
+      await api('/models/active', { method: 'PUT', body: JSON.stringify({ profile_id: selected.id }) }); showToast('已切换活动模型'); await render();
+    }) : null, selected ? button('测试连接', async () => {
+      const result = await api('/models/test', { method: 'POST', body: JSON.stringify({ profile_id: selected.id }) });
+      if (result.ok) {
+        showToast(`连接成功 · ${result.latency_ms} ms · ${result.model}${selected.capabilities?.tools ? (result.tools_verified ? ' · 工具调用已验证' : ' · 工具调用未验证') : ''}`);
+      } else {
+        showToast(`连接失败 · ${result.error_class || '未知错误'} · ${result.model || selected.model_id}`);
+      }
+      await render();
+    }) : null, selected ? button('删除配置', async () => {
+      if (!confirm('删除此模型配置？当前活动配置不能删除。')) return;
+      await api(`/models/${encodeURIComponent(selected.id)}`, { method: 'DELETE' }); state.modelDraftId = ''; state.modelCreate = false; await render();
+    }, 'danger') : null])
+  ]);
+  const rows = profiles.map(profile => {
+    const activeStatus = data.active_runtime_ready ? '活动中' : '活动配置不可用';
+    return [profile.label, profile.model_id, profile.endpoint_host || '未返回端点主机', profile.key_configured ? '已配置' : '未就绪', profile.capabilities?.tools ? (profile.capabilities.tools_verified ? '已验证' : '未验证') : '不支持', profile.id === data.active_profile_id ? activeStatus : '待用'];
+  });
+  content.append(
+    heading('模型配置', '首版支持 OpenAI Chat Completions 兼容端点；每次请求使用当时的活动 profile'),
+    section('当前模型', notice(data.active_runtime_ready ? 'check' : 'circle-help', active ? (data.active_runtime_ready ? `${active.label} · ${active.model_id} 已载入。可使用连接测试确认服务是否响应。` : `${active.label} 尚未载入，检查端点、密钥后重新激活。`) : '尚无活动模型。保存配置后测试连接，再激活要使用的模型。')),
+    section('配置模型', [field('厂商预设', provider), form,
+      notice('shield-check', '模型端点仅支持公网 HTTPS。通过面板录入的 API Key 由服务端单独保存，数据库只保留引用。'),
+      notice('circle-help', '聊天上下文、相关记忆、检索到的知识和群学习抽取所用的问答文本会发给当前模型服务商。请使用可信的服务，并确认其数据处理政策。')]),
+    section('已保存配置', rows.length ? table(['名称', '模型', '主机', '密钥', '工具调用', '状态'], rows) : empty('尚无模型配置'))
+  );
+}
+
+async function official(content) {
+  const seq = renderSeq;
+  const token = state.token;
+  const groupsQuery = new URLSearchParams({ limit: '100' });
+  if (state.officialGroupsCursor) groupsQuery.set('cursor', state.officialGroupsCursor);
+  const data = await api(`/qq/groups?${groupsQuery}`);
+  if (seq !== renderSeq || token !== state.token) return;
+  const connectionState = data.official_connection || state.data.official_connection?.state || 'unknown';
+  const connectionLabels = {
+    disabled: '未启用', connecting: '正在连接 Gateway', connected: 'Gateway 已连接',
+    disconnected: 'Gateway 已断开', webhook_observed: 'Webhook 已收到事件', unknown: '状态未知'
+  };
+  const connectionLabel = connectionLabels[connectionState] || '状态未知';
+  const groups = data.groups || [];
+  const learningModel = data.learning_model;
+  const learningModelReady = !!data.official_enabled && !!learningModel?.tools_ready;
+  const receiptsFull = !!data.observer_receipts_full;
+  const selected = groups.find(group => group.group_openid === state.officialGroup) || groups[0];
+  const selectedGroup = selected?.group_openid || '';
+  if (selectedGroup !== state.officialGroup) {
+    resetJoinRequestState();
+    state.officialGroup = selectedGroup;
+  }
+  function groupLearningState(group) {
+    const pendingFull = (group.pending_candidates ?? 0) >= 20;
+    const groupCapability = group.capabilities || {};
+    const platformCapabilityKnown = groupCapability.status === 'available' && groupCapabilityFresh(groupCapability, 5 * 60);
+    const platformReceiveReady = platformCapabilityKnown && groupCapability.recv_msg_setting === 'all';
+    const groupLearningReady = !!data.official_enabled && group.learning_enabled && !receiptsFull && !pendingFull
+      && learningModelReady && group.full_message_observed && (!platformCapabilityKnown || platformReceiveReady);
+    let groupLearningReason = '';
+    if (!data.official_enabled) groupLearningReason = 'QQ 官方 Bot 未启用。';
+    else if (!group.learning_enabled) groupLearningReason = '';
+    else if (pendingFull) groupLearningReason = '待审候选已达每群上限。';
+    else if (receiptsFull) groupLearningReason = '全局观察回执已满，暂停新的学习观察。';
+    else if (!learningModelReady) groupLearningReason = '当前模型未就绪或未验证工具调用，无法抽取未知问题答案。';
+    else if (!group.full_message_observed) {
+      if (platformReceiveReady) groupLearningReason = 'QQ 已允许全量接收，等待服务收到首条全量群消息。';
+      else if (groupCapability.status === 'whitelist_unavailable' && groupCapabilityFresh(groupCapability, 60 * 60)) {
+        groupLearningReason = `全量消息能力查询未开放${groupCapability.error_code ? `（${groupCapability.error_code}）` : ''}，且服务尚未收到全量群消息事件。`;
+      } else groupLearningReason = '尚未收到可确认全量观察的群消息事件。';
+    } else if (platformCapabilityKnown && !platformReceiveReady) {
+      groupLearningReason = `QQ 当前接收模式为 ${groupCapability.recv_msg_setting || '未知'}，全量学习暂不可用。`;
+    } else if (!platformCapabilityKnown) groupLearningReason = '平台授权的当前状态未知；服务曾实际收到全量群消息事件。';
+    return { pendingFull, groupCapability, platformCapabilityKnown, platformReceiveReady, groupLearningReady, groupLearningReason };
+  }
+  const list = h('div', { class: 'memory-list' });
+  if (!groups.length) list.append(empty('尚未观察到官方群', '群状态只来自服务已经收到的官方群事件。'));
+  for (const group of groups) {
+    const current = group.group_openid === state.officialGroup;
+    const readiness = groupLearningState(group);
+    const node = h('article', { class: `memory ${current ? 'selected' : ''}` }, [
+      h('div', {}, [h('strong', { text: group.group_openid }), h('p', { text: `学习：${group.learning_enabled ? '开启' : '关闭'} · 待审：${group.pending_candidates ?? 0}/20 · 群管：${group.moderation_enabled ? '开启' : '关闭'}` }), h('div', { class: 'row-actions' }, [tag(group.learning_enabled ? (readiness.groupLearningReady ? '学习就绪' : '等待条件满足') : '学习关闭', readiness.groupLearningReady ? 'green' : 'yellow'), tag(readiness.pendingFull ? '待审已满' : '候选容量可用', readiness.pendingFull ? 'red' : 'green')]), h('div', { class: 'sub', text: `全量消息：${readiness.platformCapabilityKnown ? `${readiness.groupCapability.recv_msg_setting} · ${fmt(readiness.groupCapability.checked_at)}` : (group.full_message_observed ? `曾实际收到 · 最近 ${fmt(group.last_full_message_at)}` : '授权未确认')} · 群管：${group.moderation_enabled ? '开启' : '关闭'}` }), readiness.groupLearningReason ? notice('circle-help', readiness.groupLearningReason) : null]),
+      button('查看详情', () => { state.officialGroup = group.group_openid; state.officialCandidateStatus = 'pending'; state.officialCandidateOffset = 0; resetJoinRequestState(); render().catch(reportError); })
+    ]);
+    list.append(node);
+  }
+  const groupPaging = h('div', { class: 'row-actions' });
+  if (state.officialGroupsHistory.length) {
+    groupPaging.append(button('上一页', () => {
+      state.officialGroupsCursor = state.officialGroupsHistory.pop() || '';
+      state.officialGroup = '';
+      resetJoinRequestState();
+      render().catch(reportError);
+    }));
+  }
+  if (data.next_cursor) {
+    groupPaging.append(button('下一页', () => {
+      state.officialGroupsHistory.push(state.officialGroupsCursor);
+      state.officialGroupsCursor = data.next_cursor;
+      state.officialGroup = '';
+      resetJoinRequestState();
+      render().catch(reportError);
+    }));
+  }
+  groupPaging.append(button('刷新群列表', () => {
+    state.officialGroupsCursor = '';
+    state.officialGroupsHistory = [];
+    state.officialGroup = '';
+    resetJoinRequestState();
+    render().catch(reportError);
+  }));
+  list.append(groupPaging);
+  const detail = [];
+  if (selected) {
+    const capabilities = selected.capabilities || {};
+    const persistedJoinStatus = capabilities.join_requests;
+    const persistedJoinCheckedAt = Number(capabilities.join_requests_checked_at);
+    const persistedJoinTtl = persistedJoinStatus === 'whitelist_unavailable' ? 60 * 60 : 5 * 60;
+    const persistedJoinFresh = ['whitelist_unavailable', 'unavailable', 'available'].includes(persistedJoinStatus)
+      && groupCapabilityFresh({ checked_at: persistedJoinCheckedAt }, persistedJoinTtl);
+    const id = encodeURIComponent(selected.group_openid);
+    const candidateStatus = select([['pending', '待审'], ['approved', '已批准'], ['rejected', '已拒绝'], ['expired', '已过期']], state.officialCandidateStatus);
+    state.officialCandidateStatus = candidateStatus.value;
+    const selectedReadiness = groupLearningState(selected);
+    const candidateOffset = Math.max(0, state.officialCandidateOffset || 0);
+    const pageSize = 20;
+    const [candidateData, auditData] = await Promise.all([
+      api(`/learning/candidates?group=${id}&status=${encodeURIComponent(candidateStatus.value)}&limit=${pageSize + 1}&offset=${candidateOffset}`).catch(error => ({ error: error.message, candidates: [] })),
+      api(`/qq/groups/${id}/audit`).catch(error => ({ error: error.message, audits: [] }))
+    ]);
+    const audits = auditData.audits || [];
+    const candidateList = h('div', { class: 'memory-list' });
+    function renderCandidates() {
+      candidateList.replaceChildren();
+      if (candidateData.error) {
+        candidateList.append(notice('circle-help', `候选暂不可读取：${candidateData.error}`));
+        return;
+      }
+      const pageRows = candidateData.candidates || [];
+      const hasNext = pageRows.length > pageSize;
+      const currentCandidates = pageRows.slice(0, pageSize);
+      if (!currentCandidates.length) {
+        candidateList.append(empty(candidateOffset ? '当前页没有候选' : (candidateStatus.value === 'pending' ? '本群暂无待审候选' : '该状态下没有候选')));
+        const pagination = pageControls(candidateOffset, 0, pageSize, false, offset => {
+          state.officialCandidateOffset = offset;
+          render().catch(reportError);
+        });
+        if (pagination) candidateList.append(pagination);
+        return;
+      }
+      currentCandidates.forEach(candidate => {
+        const question = input(candidate.question, { maxlength: 1000 });
+        const answer = h('textarea', { maxlength: 2000 }); answer.value = candidate.answer;
+        const actions = h('div', { class: 'row-actions' });
+        if (candidate.status === 'pending') actions.append(button('保存修改', async () => {
+          await api(`/learning/candidates/${candidate.id}`, { method: 'PUT', body: JSON.stringify({ question: question.value, answer: answer.value, version: candidate.version }) });
+          showToast('候选已修改；群主需重新预览后确认'); await render();
+        }, 'primary'));
+        actions.append(button('删除候选记录', async () => {
+          const note = candidate.status === 'approved' ? '该候选记录会被删除，已批准知识会保留。' : '该候选及审核内容会被删除。';
+          if (!confirm(`删除本群候选 #${candidate.id}？${note}此操作不可撤销。`)) return;
+          await api(`/learning/candidates/${candidate.id}`, { method: 'DELETE' }); showToast('候选记录已删除');
+          const lastKnownItem = currentCandidates.length === 1 && candidateOffset > 0;
+          if (lastKnownItem) state.officialCandidateOffset = candidateOffset - pageSize;
+          await render();
+        }, 'danger'));
+        const fields = candidate.status === 'pending' ? h('div', { class: 'form' }, [field('问题', question), field('答案', answer, 'wide')]) : h('div', {}, [h('strong', { text: candidate.question }), h('p', { text: candidate.answer })]);
+        candidateList.append(h('article', { class: 'memory' }, [h('div', {}, [h('div', { class: 'memory-meta sub', text: `候选 #${candidate.id} · ${candidate.status} · 到期 ${fmt(candidate.expires_at)} · 版本 ${candidate.version}` }), fields]), actions]));
+      });
+      const pagination = pageControls(candidateOffset, currentCandidates.length, pageSize, hasNext, offset => {
+        state.officialCandidateOffset = offset;
+        render().catch(reportError);
+      });
+      if (pagination) candidateList.append(pagination);
+    }
+    renderCandidates();
+    candidateStatus.addEventListener('change', () => {
+      state.officialCandidateStatus = candidateStatus.value;
+      state.officialCandidateOffset = 0;
+      render().catch(reportError);
+    });
+    detail.push(section('学习候选', h('div', {}, [field('状态', candidateStatus), candidateList])));
+    detail.push(section(
+      '群管审计（只读）',
+      auditData.error
+        ? notice('circle-help', `审计暂不可读取：${auditData.error}`)
+        : audits.length
+          ? table(
+              ['时间', '操作者角色', '动作', '目标', '禁言时长', '结果', '平台错误'],
+              audits.map(item => [
+                fmt(item.created_at), item.operator_role, item.action, item.target_id,
+                item.mute_minutes == null ? '—' : `${item.mute_minutes} 分钟`, item.result, item.platform_error_code ?? '—'
+              ])
+            )
+          : empty('暂无群管操作记录')
+    ));
+    const receiveAll = capabilities.recv_msg_setting === 'all';
+    const capabilityFresh = capabilities.status === 'available' && groupCapabilityFresh(capabilities, 5 * 60);
+    const whitelistStatusFresh = capabilities.status === 'whitelist_unavailable' && groupCapabilityFresh(capabilities, 60 * 60);
+    const capabilityStatus = capabilityFresh || whitelistStatusFresh ? capabilities.status : 'unknown';
+    const lastCapabilityAt = capabilities.checked_at ? fmt(capabilities.checked_at) : '时间未知';
+    const observationLabel = !data.official_enabled ? 'QQ 官方 Bot 未启用'
+      : !selected.learning_enabled ? '学习已关闭'
+        : receiptsFull ? '回执容量已满，暂停新观察'
+          : !learningModelReady ? '活动模型工具调用未验证或服务未载入模型'
+          : capabilityStatus === 'available'
+              ? receiveAll ? (selected.full_message_observed ? `QQ 当前允许全量接收（${lastCapabilityAt}）` : 'QQ 已允许全量接收，等待服务收到首条全量事件') : `当前模式 ${capabilities.recv_msg_setting || '未知'}，需群主授权全量接收`
+              : capabilities.status === 'available' && !receiveAll
+                ? `最近一次查询（${lastCapabilityAt}）显示 ${capabilities.recv_msg_setting || '非全量'} 接收；状态已过期，${selected.full_message_observed ? '服务曾收到全量群消息' : '尚未收到全量群消息'}`
+              : selected.full_message_observed ? '平台能力状态未知；服务曾收到全量群消息事件'
+                : whitelistStatusFresh ? `能力查询未开放${capabilities.error_code ? `（${capabilities.error_code}）` : ''}，尚未收到全量事件`
+                  : '授权状态未知，等待全量群消息事件';
+    const capabilitySummary = table(['项目', '状态'], [
+      ['学习开关', selected.learning_enabled ? '开启' : '关闭'],
+      ['学习可用性', selectedReadiness.groupLearningReady ? '就绪' : (selectedReadiness.groupLearningReason || '待确认')],
+      ['模型工具调用', learningModelReady ? '已验证' : '未就绪'],
+      ['全量消息观察', observationLabel],
+      ['最近一次平台状态', capabilities.status === 'available' ? `${receiveAll ? '允许全量接收' : `仅接收 ${capabilities.recv_msg_setting || '未知'} 消息`} · ${lastCapabilityAt}${capabilityFresh ? ' · 状态有效' : ' · 状态已过期'}` : (capabilityStatus === 'whitelist_unavailable' ? `状态接口未开放 · ${capabilities.error_code || '无错误码'}${lastCapabilityAt === '时间未知' ? '' : ` · ${lastCapabilityAt}`}` : '未能确认')],
+      ['入群申请读取能力', persistedJoinFresh ? `${capabilities.join_requests === 'available' ? '可读取' : (capabilities.join_requests === 'whitelist_unavailable' ? '白名单未开放' : '平台拒绝')} · ${fmt(capabilities.join_requests_checked_at)}${capabilities.join_requests_error_code ? ` · 错误 ${capabilities.join_requests_error_code}` : ''}` : '未检查或缓存已过期'],
+      ['回执容量', receiptsFull ? '全局已满' : '可用'],
+      ['API 返回的 Bot 群角色', capabilities.bot_member_role || capabilities.member_role || '未知'],
+      ['平台错误码', capabilities.error_code || '—'],
+      ['最近收到全量事件', selected.last_full_message_at ? fmt(selected.last_full_message_at) : '尚未收到'],
+      ['pending 候选', (selected.pending_candidates ?? 0) >= 20 ? '20/20，候选容量已满' : `${selected.pending_candidates ?? 0}/20`],
+      ['群管开关', selected.moderation_enabled ? '开启' : '关闭']
+    ]);
+    detail.push(section('学习与平台能力', capabilitySummary));
+    if (seq !== renderSeq || token !== state.token) return;
+    const group = selected.group_openid;
+    const joinCursor = state.officialJoinCursor || '';
+    const hasCachedJoin = state.officialJoinData?.group === group;
+    const cachedJoin = hasCachedJoin ? state.officialJoinData.result : null;
+    const joinItems = cachedJoin?.items || [];
+    const joinErrorTtl = cachedJoin?.capability === 'whitelist_unavailable' ? 60 * 60 : 5 * 60;
+    const joinErrorFresh = ['whitelist_unavailable', 'unavailable'].includes(cachedJoin?.capability)
+      && groupCapabilityFresh({ checked_at: cachedJoin.checked_at }, joinErrorTtl);
+    const joinUnavailable = joinErrorFresh || (!cachedJoin && persistedJoinFresh && persistedJoinStatus !== 'available');
+    const joinWhitelistUnavailable = cachedJoin?.capability === 'whitelist_unavailable'
+      || (!cachedJoin && persistedJoinFresh && persistedJoinStatus === 'whitelist_unavailable');
+    const joinCheckedAt = Number(cachedJoin?.checked_at || persistedJoinCheckedAt);
+    const joinErrorCode = cachedJoin?.platform_error_code || capabilities.join_requests_error_code;
+    const joinRetryMs = () => joinUnavailable ? Math.max(0, (joinCheckedAt + (joinWhitelistUnavailable ? 60 * 60 : 5 * 60)) * 1000 - Date.now()) : 0;
+    const joinRetrySecs = () => Math.ceil(joinRetryMs() / 1000);
+    const sameJoinGroup = () => token && token === state.token && state.officialGroup === group;
+    const isJoinView = () => sameJoinGroup() && state.page === 'official' && state.officialJoinUpdate === updateJoinControls;
+    async function loadJoinRequests(cursor) {
+      if (!isJoinView() || state.officialJoinLoading || joinRetrySecs() || officialJoinCooldownMs(group)) return;
+      const generation = ++state.officialJoinGeneration;
+      const currentRequest = () => sameJoinGroup() && generation === state.officialJoinGeneration;
+      state.officialJoinLastReadAt[group] = Date.now();
+      state.officialJoinLoading = true;
+      updateJoinControls();
+      const params = new URLSearchParams();
+      if (cursor) params.set('cursor', cursor);
+      let result;
+      let failure;
+      try {
+        result = await api(`/qq/groups/${id}/join-requests?${params}`);
+      } catch (error) {
+        failure = error;
+      }
+      if (!currentRequest()) return;
+      state.officialJoinLoading = false;
+      if (failure?.status === 401) throw failure;
+      if (failure?.status === 429 || result?.rate_limited) {
+        state.officialJoinLastReadAt[group] = Date.now();
+        const retryAfterSeconds = Number(result?.retry_after_seconds);
+        if (Number.isFinite(retryAfterSeconds) && retryAfterSeconds > panelJoinRequestCooldownSecs) {
+          state.officialJoinRetryAfterUntil[group] = Date.now() + Math.min(retryAfterSeconds, 86400) * 1000;
+        }
+        if (state.page === 'official') showToast('入群申请读取达到频率限制，请稍后重试');
+        state.officialJoinUpdate?.();
+        return;
+      }
+      if (failure) result = { error: failure.message, status: failure.status, capability: 'unknown', items: [] };
+      state.officialJoinCursor = cursor || '';
+      state.officialJoinData = { group, cursor: cursor || '', result };
+      if (state.page === 'official') {
+        try { await render(); }
+        finally { if (currentRequest()) state.officialJoinUpdate?.(); }
+      }
+    }
+    let joinView;
+    if (joinUnavailable) joinView = notice('circle-help', '');
+    else if (!cachedJoin && persistedJoinFresh) joinView = notice('circle-help', `最近一次平台检查为 ${fmt(capabilities.join_requests_checked_at)}，仍需手动读取申请列表；面板不会自动请求 QQ。`);
+    else if (!cachedJoin) joinView = notice('circle-help', '点击“读取入群申请”后，每次从 QQ 读取至多 50 条；面板不会在刷新时重复请求。');
+    else if (cachedJoin.error) joinView = notice('circle-help', `入群申请${cachedJoin.status === 503 ? '服务不可用' : '暂时失败'}，平台能力状态未知：${cachedJoin.error}`);
+    else if (cachedJoin.capability === 'unknown') joinView = notice('circle-help', `无法确认入群申请能力：${cachedJoin.platform_error_code ? decodePanelError(new Error(`HTTP 200, code ${cachedJoin.platform_error_code}`)) : 'QQ 平台返回暂时性错误'}`);
+    else if (cachedJoin.capability !== 'available') joinView = notice('circle-help', `入群申请能力状态：${cachedJoin.capability || '未知'}`);
+    else joinView = h('div', {}, [
+      joinItems.length ? table(['申请人 OpenID', '申请 ID', '时间'], joinItems.map(item => [item.member_openid, item.request_id, fmt(item.created_at)])) : empty('当前页没有入群申请'),
+    ]);
+    const canReadNextJoinPage = !!cachedJoin?.next_cursor;
+    const joinButtonLabel = canReadNextJoinPage ? '读取下一页（最多 50 条）' : '读取入群申请（最多 50 条）';
+    const joinButton = button(joinButtonLabel,
+      () => loadJoinRequests(canReadNextJoinPage ? cachedJoin.next_cursor : (hasCachedJoin ? joinCursor : '')),
+      'join-request-load', canReadNextJoinPage ? 'chevron-right' : 'refresh-cw');
+    const cooldownNotice = notice('circle-help', '入群申请读取有频率限制，冷却结束后可手动重试。');
+    function updateJoinControls() {
+      if (!isJoinView()) return;
+      const delay = officialJoinCooldownMs(group);
+      const capabilityDelay = joinRetryMs();
+      const retry = joinRetrySecs();
+      const label = retry ? `平台限制缓存 · ${retry}秒`
+        : state.officialJoinLoading ? '正在读取…'
+          : delay ? `读取冷却 · ${Math.ceil(delay / 1000)}秒` : joinButtonLabel;
+      joinButton.disabled = !!(retry || delay || state.officialJoinLoading);
+      joinButton.title = label;
+      joinButton.setAttribute('aria-label', label);
+      $('.button-label', joinButton).textContent = label;
+      cooldownNotice.classList.toggle('hidden', !delay || !!retry || state.officialJoinLoading);
+      if (joinUnavailable) {
+        $('.sub', joinView).textContent = retry
+          ? `QQ 平台${joinWhitelistUnavailable ? '白名单尚未开通' : '暂不允许读取'}入群申请${joinErrorCode ? `（错误 ${joinErrorCode}）` : ''} · ${joinCheckedAt ? fmt(joinCheckedAt) : '时间未知'}。${retry} 秒后可手动重试。`
+          : 'QQ 平台能力缓存已过期，可手动重试。';
+      }
+      clearTimeout(state.officialJoinRefreshTimer);
+      const nextUpdate = Math.min(...[delay, capabilityDelay].filter(value => value > 0));
+      state.officialJoinRefreshTimer = Number.isFinite(nextUpdate) ? setTimeout(updateJoinControls, nextUpdate) : null;
+    }
+    detail.push(section('入群申请（只读）', [joinView, cooldownNotice], joinButton));
+    state.officialJoinUpdate = updateJoinControls;
+    updateJoinControls();
+    const memberOpenId = input('', { placeholder: '来源成员 OpenID', maxlength: 256 });
+    const erasePhrase = input('', { placeholder: '输入 DELETE 确认清理学习来源数据' });
+    const erase = button('删除该成员学习数据', async () => {
+      if (!memberOpenId.value.trim()) throw new Error('请输入来源成员 OpenID');
+      if (erasePhrase.value !== 'DELETE') throw new Error('请输入 DELETE 才能确认');
+      if (!confirm(`将删除群 ${selected.group_openid} 中与该成员相关的学习候选和派生知识。不会删除聊天记录、个人记忆或群管审计。继续？`)) return;
+      const result = await api(`/learning/members/${id}/${encodeURIComponent(memberOpenId.value.trim())}`, { method: 'DELETE', body: JSON.stringify({ confirm: true }) });
+      memberOpenId.value = ''; erasePhrase.value = '';
+      showToast(`已删除候选 ${result.deleted_candidates} 条、知识 ${result.deleted_knowledge} 条、来源 ${result.deleted_sources} 条`);
+      await render();
+    }, 'danger');
+    detail.push(section('学习来源删除', h('div', { class: 'form' }, [
+      notice('circle-help', '仅清理所选群内该成员参与的学习候选、派生知识和来源关系；不会删除聊天历史、个人记忆、运行日志或群管审计。'),
+      field('成员 OpenID', memberOpenId), field('确认操作', erasePhrase), h('div', { class: 'form-footer' }, [erase])
+    ])));
+  }
+  content.append(
+    heading('QQ 群学习与群管理', '群状态、入群申请和群管审计仅供查看；面板可维护学习候选。'),
+    section('学习可用性', h('div', { class: 'connection-list' }, [
+      h('div', { class: 'connection-row' }, [h('div', { class: 'connection-copy' }, [h('strong', { text: '官方群渠道' }), h('span', { class: 'sub', text: connectionState === 'webhook_observed' ? 'Webhook 最近收到有效事件' : (state.data.official_connection?.transport ? `传输：${state.data.official_connection.transport}${state.data.official_connection?.checked === false ? ' · 最近状态尚未确认' : ''}` : '传输状态未知') })]), tag(!data.official_enabled ? '未启用' : connectionLabel, ['connected', 'webhook_observed'].includes(connectionState) ? 'green' : (connectionState === 'disconnected' ? 'red' : 'yellow'))]),
+      h('div', { class: 'connection-row' }, [h('div', { class: 'connection-copy' }, [h('strong', { text: '学习模型' }), h('span', { class: 'sub', text: learningModel ? `${learningModel.label} · ${learningModel.model_id}` : '没有已载入的活动运行时' })]), tag(learningModelReady ? '工具调用已验证' : '未就绪', learningModelReady ? 'green' : 'yellow')]),
+      h('div', { class: 'connection-row' }, [h('div', { class: 'connection-copy' }, [h('strong', { text: '观察回执容量' }), h('span', { class: 'sub', text: '全局 24 小时观察回执上限' })]), tag(receiptsFull ? '已满，停止新观察' : '可用', receiptsFull ? 'red' : 'green')])
+    ])),
+    data.observer_receipts_full ? section('观察降级', notice('circle-help', '全局学习观察回执达到容量上限。服务会暂停新观察事件，直到过期回执清理出空间。')) : null,
+    section('已观察官方群', list), ...detail,
+    section('使用说明', notice('shield-check', '学习默认关闭，由本群群主通过 /dfybot 命令控制。普通观察仅用于短期内存上下文；模型处理的对话或学习问答会发给配置的服务商。学习候选只能由群主在原群预览、批准或拒绝；群管写操作由具备相应角色的成员在原群发起。'))
+  );
+}
+
 async function stickers(content) {
   const stickers = await api('/stickers?limit=100');
   const rows = stickers.map(sticker => {
@@ -613,7 +1222,7 @@ async function permissions(content) {
   content.append(
     heading('权限与安全', '群聊默认仅在被提及时回复。敏感操作需要主人私聊授权。'),
     section('会话权限', form), section('渠道权限', channels),
-    section('安全设置', notice('shield-check', '管理接口需要 Bearer 管理令牌。模型及 QQ 机器人密钥只从服务端环境变量读取。群聊上下文、人物记忆和会话历史严格按渠道与会话隔离。'))
+    section('安全设置', notice('shield-check', '管理接口需要 Bearer 管理令牌。QQ 机器人密钥由服务端配置提供；模型 API Key 可在模型页写入服务端受限密钥文件，且不会回显。群聊上下文、人物记忆和会话历史按渠道与会话隔离。'))
   );
 }
 
@@ -644,7 +1253,7 @@ async function system(content) {
   );
 }
 
-const views = { overview, chats, persona, memory, stickers, voice, proactive, permissions, system };
+const views = { overview, chats, persona, memory, models, knowledge, official, stickers, voice, proactive, permissions, system };
 
 function wireShell() {
   $('#nav')?.addEventListener('click', event => {
@@ -661,6 +1270,8 @@ function wireShell() {
   $('#logout')?.addEventListener('click', () => {
     state.token = '';
     sessionStorage.removeItem('aurabot-token');
+    state.modelDraftId = '';
+    state.modelCreate = false;
     showLogin('');
   });
   $('#loginForm')?.addEventListener('submit', guarded(async event => {

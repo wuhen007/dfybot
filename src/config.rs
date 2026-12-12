@@ -164,8 +164,8 @@ impl Default for Official {
             transport: "webhook".into(),
             app_id: "".into(),
             secret_env: "AURABOT_QQ_SECRET".into(),
-            base_url: "https://api.sgroup.qq.com".into(),
-            token_url: "https://bots.qq.com/app/getAppAccessToken".into(),
+            base_url: crate::adapters::official_api::OPENAPI_BASE_URL.into(),
+            token_url: crate::adapters::official_api::TOKEN_URL.into(),
             reply_window_secs: 240,
         }
     }
@@ -191,9 +191,10 @@ impl Default for Voice {
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
-        let value: Self =
+        let mut value: Self =
             toml::from_str(&std::fs::read_to_string(path).context("read configuration")?)
                 .context("parse configuration")?;
+        crate::adapters::official_api::normalize_official_config(&mut value.official);
         value.validate()?;
         Ok(value)
     }
@@ -244,14 +245,13 @@ impl Config {
         {
             bail!("invalid proactive schedule");
         }
-        for url in [
-            &self.model.base_url,
-            &self.voice.base_url,
-            &self.official.base_url,
-            &self.official.token_url,
-        ] {
+        for url in [&self.voice.base_url] {
             validate_url(url, &["https", "http"])?;
         }
+        crate::model::validate_model_url(&self.model.base_url)?;
+        let mut official = self.official.clone();
+        crate::adapters::official_api::normalize_official_config(&mut official);
+        crate::adapters::official_api::validate_official_config(&official)?;
         if !(5..=180).contains(&self.model.timeout_secs)
             || !(1..=8192).contains(&self.model.max_tokens)
             || !(0.0..=2.0).contains(&self.model.temperature)
@@ -267,7 +267,7 @@ impl Config {
         }
         if self.official.enabled
             && (self.official.app_id.is_empty()
-                || !(30..=240).contains(&self.official.reply_window_secs)
+                || !(30..=3600).contains(&self.official.reply_window_secs)
                 || !["webhook", "websocket"].contains(&self.official.transport.as_str()))
         {
             bail!("invalid official bot configuration");
@@ -290,7 +290,7 @@ pub fn validate_url(value: &str, schemes: &[&str]) -> Result<()> {
     if !schemes.contains(&url.scheme())
         || url.host_str().is_none()
         || !url.username().is_empty()
-        || url.password().is_some()
+        || url.as_str().contains('@')
         || url.query().is_some()
         || url.fragment().is_some()
     {

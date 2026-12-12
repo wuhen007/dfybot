@@ -2,13 +2,17 @@ use crate::{
     adapters::official,
     config::Config,
     engine::Engine,
-    store::{MemoryDraft, MemoryKind, Settings, Store},
+    store::{
+        KnowledgeDraft, KnowledgeEntry, KnowledgeImportDraft, KnowledgeScope, KnowledgeStatus,
+        MAX_KNOWLEDGE_ARCHIVE_BYTES, MemoryDraft, MemoryKind, Settings, Store,
+    },
     types::now,
 };
 use axum::{
     Json, Router,
     body::{Body, Bytes},
     extract::{Path, Query, State},
+    handler::Handler,
     http::{HeaderMap, HeaderValue, Method, Request, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
@@ -18,6 +22,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc};
 use tower_http::{set_header::SetResponseHeaderLayer, trace::TraceLayer};
+
+mod groups;
+mod models;
+use groups::*;
+use models::*;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -71,6 +80,101 @@ pub struct SessionPersona {
     persona: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KnowledgeQuery {
+    scope: Option<String>,
+    #[serde(default)]
+    q: String,
+    #[serde(default = "default_limit")]
+    limit: usize,
+    #[serde(default)]
+    offset: usize,
+    status: Option<KnowledgeStatus>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KnowledgeInput {
+    question: String,
+    answer: String,
+    scope: KnowledgeScope,
+    #[serde(default)]
+    status: Option<KnowledgeStatus>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KnowledgeUpdateInput {
+    question: String,
+    answer: String,
+    #[serde(default)]
+    status: Option<KnowledgeStatus>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KnowledgeStatusInput {
+    status: KnowledgeStatus,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum KnowledgeWriteInput {
+    Content(KnowledgeUpdateInput),
+    Status(KnowledgeStatusInput),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KnowledgeScopeInput {
+    scope: KnowledgeScope,
+    #[serde(default)]
+    confirm_shared: bool,
+}
+
+fn parse_knowledge_scope(value: &str) -> Result<KnowledgeScope, ApiError> {
+    match value {
+        "shared" => Ok(KnowledgeScope::Shared),
+        value if value.starts_with("group:") => {
+            let id = &value[6..];
+            if !KnowledgeScope::valid_group_openid(id) {
+                Err(ApiError::bad("invalid knowledge scope"))
+            } else {
+                Ok(KnowledgeScope::Group(id.to_owned()))
+            }
+        }
+        _ => Err(ApiError::bad("scope must be shared or group:<openid>")),
+    }
+}
+
+fn valid_knowledge(question: &str, answer: &str, scope: &KnowledgeScope) -> bool {
+    !question.trim().is_empty()
+        && question.chars().count() <= 1000
+        && !answer.trim().is_empty()
+        && answer.chars().count() <= 4000
+        && match scope {
+            KnowledgeScope::Shared => true,
+            KnowledgeScope::Group(id) => KnowledgeScope::valid_group_openid(id),
+        }
+}
+
+fn knowledge_entry(entry: KnowledgeEntry) -> Value {
+    let source_message_count = entry.source_message_ids.len();
+    json!({
+        "id":entry.id,
+        "question":entry.question,
+        "answer":entry.answer,
+        "scope":entry.scope,
+        "status":entry.status,
+        "source_candidate_id":entry.source_candidate_id,
+        "source_message_count":source_message_count,
+        "created_at":entry.created_at,
+        "updated_at":entry.updated_at,
+        "version":entry.version,
+    })
+}
+
 pub fn router(engine: Engine, cfg: Arc<Config>, token: &str) -> Router {
     let store = engine.store().clone();
     let state = AppState {
@@ -102,6 +206,80 @@ pub fn router(engine: Engine, cfg: Arc<Config>, token: &str) -> Router {
         .route("/api/memories", get(memories).post(add_memory))
         .route("/api/memories/import", post(import_memories))
         .route(
+            "/api/knowledge",
+            get(knowledge_list)
+                .post(knowledge_create.layer(axum::extract::DefaultBodyLimit::max(32 * 1024))),
+        )
+        .route("/api/knowledge/export", get(knowledge_export))
+        .route(
+            "/api/knowledge/import",
+            post(knowledge_import).layer(axum::extract::DefaultBodyLimit::max(
+                MAX_KNOWLEDGE_ARCHIVE_BYTES,
+            )),
+        )
+        .route(
+            "/api/knowledge/{id}",
+            get(knowledge_get)
+                .put(knowledge_update.layer(axum::extract::DefaultBodyLimit::max(32 * 1024)))
+                .delete(knowledge_delete),
+        )
+        .route(
+            "/api/knowledge/{id}/scope",
+            post(knowledge_set_scope.layer(axum::extract::DefaultBodyLimit::max(4 * 1024))),
+        )
+        .route(
+            "/api/models",
+            get(models).post(save_model.layer(axum::extract::DefaultBodyLimit::max(64 * 1024))),
+        )
+        .route(
+            "/api/models/{id}",
+            put(update_model.layer(axum::extract::DefaultBodyLimit::max(64 * 1024)))
+                .delete(delete_model),
+        )
+        .route(
+            "/api/models/active",
+            axum::routing::put(activate_model_from_body)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/models/test",
+            post(test_model_from_body).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route("/api/models/{id}/activate", post(activate_model))
+        .route("/api/models/{id}/test", post(test_model))
+        .route("/api/official/groups", get(official_groups))
+        .route("/api/qq/groups", get(official_groups))
+        .route(
+            "/api/official/groups/{group}/candidates",
+            get(official_group_candidates),
+        )
+        .route(
+            "/api/official/groups/{group}/audit",
+            get(official_group_audit),
+        )
+        .route(
+            "/api/official/groups/{group}/join-requests",
+            get(official_group_join_requests),
+        )
+        .route(
+            "/api/qq/groups/{group}/candidates",
+            get(official_group_candidates),
+        )
+        .route("/api/qq/groups/{group}/audit", get(official_group_audit))
+        .route(
+            "/api/qq/groups/{group}/join-requests",
+            get(official_group_join_requests),
+        )
+        .route("/api/learning/candidates", get(all_learning_candidates))
+        .route(
+            "/api/learning/candidates/{id}",
+            put(edit_learning_candidate).delete(delete_learning_candidate),
+        )
+        .route(
+            "/api/learning/members/{group}/{member}",
+            axum::routing::delete(erase_learning_member),
+        )
+        .route(
             "/api/memories/{id}",
             put(update_memory).delete(delete_memory),
         )
@@ -112,15 +290,242 @@ pub fn router(engine: Engine, cfg: Arc<Config>, token: &str) -> Router {
         )
         .route("/api/maintenance", post(maintenance))
         .route("/api/backup", get(backup))
-        .route("/api/restore", post(restore))
-        .layer(axum::extract::DefaultBodyLimit::max(256 * 1024 * 1024))
+        .route(
+            "/api/restore",
+            post(restore).layer(axum::extract::DefaultBodyLimit::max(256 * 1024 * 1024)),
+        )
         .layer(middleware::from_fn_with_state(state.clone(), authenticate))
         .layer(TraceLayer::new_for_http())
         .layer(SetResponseHeaderLayer::if_not_present(
             axum::http::header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
         ))
+        .layer(middleware::from_fn(api_no_store))
         .with_state(state)
+}
+
+async fn knowledge_list(
+    State(s): State<AppState>,
+    Query(q): Query<KnowledgeQuery>,
+) -> Result<Json<Value>, ApiError> {
+    if q.q.chars().count() > 256 || q.offset > 20_000 {
+        return Err(ApiError::bad(
+            "knowledge search query or offset is outside limits",
+        ));
+    }
+    let scope = q.scope.as_deref().map(parse_knowledge_scope).transpose()?;
+    let rows = s
+        .store
+        .list_knowledge(scope.as_ref(), &q.q, q.status, q.limit, q.offset)?;
+    Ok(Json(Value::Array(
+        rows.into_iter().map(knowledge_entry).collect(),
+    )))
+}
+
+async fn knowledge_get(
+    State(s): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Response, ApiError> {
+    let Some(entry) = s.store.knowledge(id)? else {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    };
+    Ok(Json(knowledge_entry(entry)).into_response())
+}
+
+async fn knowledge_create(
+    State(s): State<AppState>,
+    Json(v): Json<KnowledgeInput>,
+) -> Result<Json<Value>, ApiError> {
+    if v.status
+        .as_ref()
+        .is_some_and(|status| *status != KnowledgeStatus::Approved)
+    {
+        return Err(ApiError::bad(
+            "new manual knowledge is approved on creation; use PUT to disable it later",
+        ));
+    }
+    if !valid_knowledge(&v.question, &v.answer, &v.scope) {
+        return Err(ApiError::bad(
+            "invalid knowledge question, answer, or scope",
+        ));
+    }
+    let id = s
+        .store
+        .save_knowledge(&KnowledgeDraft {
+            question: v.question,
+            answer: v.answer,
+            scope: v.scope,
+        })
+        .map_err(knowledge_write_error)?;
+    Ok(Json(json!({"id":id})))
+}
+
+async fn knowledge_update(
+    State(s): State<AppState>,
+    Path(id): Path<i64>,
+    Json(v): Json<KnowledgeWriteInput>,
+) -> Result<Json<Value>, ApiError> {
+    let updated = match v {
+        KnowledgeWriteInput::Content(v) => {
+            if v.question.trim().is_empty()
+                || v.question.chars().count() > 1000
+                || v.answer.trim().is_empty()
+                || v.answer.chars().count() > 4000
+            {
+                return Err(ApiError::bad("invalid knowledge question or answer"));
+            }
+            s.store
+                .update_knowledge(id, &v.question, &v.answer, v.status)
+                .map_err(knowledge_write_error)?
+        }
+        KnowledgeWriteInput::Status(v) => {
+            if !s.store.set_knowledge_status(id, v.status)? {
+                return Err(ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "knowledge entry not found",
+                ));
+            }
+            true
+        }
+    };
+    Ok(Json(json!({"updated":updated})))
+}
+
+async fn knowledge_delete(
+    State(s): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(json!({"deleted":s.store.delete_knowledge(id)?})))
+}
+
+async fn knowledge_set_scope(
+    State(s): State<AppState>,
+    Path(id): Path<i64>,
+    Json(v): Json<KnowledgeScopeInput>,
+) -> Result<Json<Value>, ApiError> {
+    if let KnowledgeScope::Group(group) = &v.scope {
+        if !KnowledgeScope::valid_group_openid(group) {
+            return Err(ApiError::bad("invalid group knowledge scope"));
+        }
+    }
+    if v.scope == KnowledgeScope::Shared && !v.confirm_shared {
+        return Err(ApiError::bad(
+            "changing knowledge scope to shared requires confirm_shared=true",
+        ));
+    }
+    let updated = s
+        .store
+        .set_knowledge_scope(id, &v.scope)
+        .map_err(knowledge_write_error)?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "knowledge entry not found"))?;
+    Ok(Json(json!({"updated":updated})))
+}
+
+fn knowledge_write_error(error: anyhow::Error) -> ApiError {
+    let message = error.to_string();
+    if message.contains("knowledge entry not found") {
+        ApiError::new(StatusCode::NOT_FOUND, &message)
+    } else if message.contains("duplicate conflict")
+        || message.contains("capacity reached")
+        || message == "learned knowledge origin is missing"
+    {
+        ApiError::conflict(&message)
+    } else if message.contains("learned knowledge can only move to")
+        || message.contains("knowledge question is empty after normalization")
+        || message.contains("knowledge contents exceed allowed length")
+        || message.contains("knowledge question or answer is outside the allowed length")
+        || message.contains("knowledge group scope is invalid")
+    {
+        ApiError::bad(&message)
+    } else {
+        ApiError::from(error)
+    }
+}
+
+async fn knowledge_export(
+    State(s): State<AppState>,
+    Query(q): Query<KnowledgeExportQuery>,
+) -> Result<Response, ApiError> {
+    let scope = q.scope.as_deref().map(parse_knowledge_scope).transpose()?;
+    let bytes = s.store.export_knowledge_json(scope.as_ref())?;
+    let mut response = Response::new(Body::from(bytes));
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=dfybot-knowledge.json"),
+    );
+    Ok(response)
+}
+
+async fn knowledge_import(State(s): State<AppState>, body: Bytes) -> Result<Json<Value>, ApiError> {
+    if body.len() > MAX_KNOWLEDGE_ARCHIVE_BYTES {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "knowledge import exceeds 10 MiB",
+        ));
+    }
+    let archive: Value = serde_json::from_slice(&body)
+        .map_err(|_| ApiError::bad("knowledge import must be a valid JSON archive"))?;
+    let version = archive.get("version").and_then(Value::as_u64);
+    let Some(entries) = archive.get("entries").and_then(Value::as_array) else {
+        return Err(ApiError::bad(
+            "knowledge import field entries must be an array",
+        ));
+    };
+    if version != Some(1) || entries.len() > 5000 {
+        return Err(ApiError::bad(
+            "knowledge import archive version or entry count is invalid",
+        ));
+    }
+    let drafts = entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            if entry.as_object().is_none_or(|object| {
+                !["question", "answer", "scope"]
+                    .iter()
+                    .all(|key| object.contains_key(*key))
+                    || object.keys().any(|key| {
+                        !["question", "answer", "scope", "status"].contains(&key.as_str())
+                    })
+            }) {
+                return Err(ApiError::bad(&format!(
+                    "entry {} must contain only question, answer, scope, and optional status",
+                    index + 1
+                )));
+            }
+            serde_json::from_value::<KnowledgeImportDraft>(entry.clone()).map_err(|error| {
+                ApiError::bad(&format!("entry {} has invalid fields: {error}", index + 1))
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if archive.as_object().is_none_or(|object| object.len() != 2) {
+        return Err(ApiError::bad(
+            "knowledge import archive may contain only version and entries",
+        ));
+    }
+    let ids = s.store.import_knowledge(&drafts).map_err(|error| {
+        let message = error.to_string();
+        if message.starts_with("entry ") && message.contains("duplicate conflict") {
+            ApiError::conflict(&message)
+        } else if message.starts_with("entry ") || message.starts_with("knowledge import exceeds ")
+        {
+            ApiError::bad(&message)
+        } else {
+            ApiError::from(error)
+        }
+    })?;
+    Ok(Json(json!({"imported":ids.len(),"ids":ids})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KnowledgeExportQuery {
+    scope: Option<String>,
 }
 async fn official_webhook(State(s): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     official::handle_webhook(&s.cfg, &s.engine, headers, body).await
@@ -151,6 +556,17 @@ async fn authenticate(State(s): State<AppState>, req: Request<Body>, next: Next)
         )
             .into_response()
     }
+}
+async fn api_no_store(req: Request<Body>, next: Next) -> Response {
+    let is_api = req.uri().path() == "/api" || req.uri().path().starts_with("/api/");
+    let mut response = next.run(req).await;
+    if is_api {
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+    }
+    response
 }
 fn constant_eq(a: &str, b: &str) -> bool {
     use subtle::ConstantTimeEq;
@@ -184,8 +600,9 @@ async fn health() -> Json<Value> {
 }
 async fn status(State(s): State<AppState>) -> Json<Value> {
     let st = s.engine.settings_handle().lock().await.clone();
+    let official_connection = s.engine.official_connection_state().await;
     Json(
-        json!({"ok":true,"enabled":st.enabled,"dry_run":st.dry_run,"official_enabled":s.cfg.official.enabled,"onebot_enabled":s.cfg.onebot.enabled,"voice_enabled":s.cfg.voice.enabled,"queue_capacity":s.cfg.server.queue_capacity,"workers":s.cfg.server.workers}),
+        json!({"ok":true,"enabled":st.enabled,"dry_run":st.dry_run,"official_enabled":s.cfg.official.enabled,"official_connection":official_connection,"onebot_enabled":s.cfg.onebot.enabled,"voice_enabled":s.cfg.voice.enabled,"queue_capacity":s.cfg.server.queue_capacity,"workers":s.cfg.server.workers}),
     )
 }
 async fn pet_state(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
@@ -347,8 +764,19 @@ async fn traces(
 }
 async fn get_settings(State(s): State<AppState>) -> Json<Value> {
     let x = s.engine.settings_handle().lock().await.clone();
+    let model = s.engine.model_runtime().snapshot();
+    let active_model_profile_id = model.as_ref().map(|snapshot| snapshot.profile.id.as_str());
+    let model_label = model
+        .as_ref()
+        .map(|snapshot| snapshot.profile.label.as_str());
+    let model_id = model
+        .as_ref()
+        .map(|snapshot| snapshot.profile.model_id.as_str());
+    let vision = model
+        .as_ref()
+        .map(|snapshot| snapshot.profile.capabilities.vision);
     Json(
-        json!({"enabled":x.enabled,"dry_run":x.dry_run,"persona":x.persona,"group_mode":x.group_mode,"voice_replies":x.voice_replies,"proactive":x.proactive,"context_messages":x.context_messages,"group_keywords":x.group_keywords,"cooldown_secs":x.cooldown_secs,"memory_limit":x.memory_limit,"memory_recall":x.memory_recall,"auto_memory":x.auto_memory,"awake_start":x.awake_start,"awake_end":x.awake_end,"utc_offset_hours":x.utc_offset_hours,"proactive_interval_minutes":x.proactive_interval_minutes,"proactive_sessions":x.proactive_sessions,"proactive_goals":x.proactive_goals,"night_message":x.night_message,"night_message_hour":x.night_message_hour,"max_reply_chars":s.cfg.chat.max_reply_chars,"max_reply_parts":s.cfg.chat.max_reply_parts,"model_name":s.cfg.model.name,"vision":s.cfg.model.vision,"tts_model":s.cfg.voice.tts_model,"asr_model":s.cfg.voice.asr_model,"tts_voice":s.cfg.voice.tts_voice,"sticker_count":s.store.stickers(100).map(|x|x.len()).unwrap_or(0)}),
+        json!({"enabled":x.enabled,"dry_run":x.dry_run,"persona":x.persona,"group_mode":x.group_mode,"voice_replies":x.voice_replies,"proactive":x.proactive,"context_messages":x.context_messages,"group_keywords":x.group_keywords,"cooldown_secs":x.cooldown_secs,"memory_limit":x.memory_limit,"memory_recall":x.memory_recall,"auto_memory":x.auto_memory,"awake_start":x.awake_start,"awake_end":x.awake_end,"utc_offset_hours":x.utc_offset_hours,"proactive_interval_minutes":x.proactive_interval_minutes,"proactive_sessions":x.proactive_sessions,"proactive_goals":x.proactive_goals,"night_message":x.night_message,"night_message_hour":x.night_message_hour,"max_reply_chars":s.cfg.chat.max_reply_chars,"max_reply_parts":s.cfg.chat.max_reply_parts,"active_model_profile_id":active_model_profile_id,"model_label":model_label,"model_id":model_id,"model_name":model_id,"vision":vision,"tts_model":s.cfg.voice.tts_model,"asr_model":s.cfg.voice.asr_model,"tts_voice":s.cfg.voice.tts_voice,"sticker_count":s.store.stickers(100).map(|x|x.len()).unwrap_or(0)}),
     )
 }
 async fn put_settings(
@@ -575,15 +1003,18 @@ async fn restore(State(s): State<AppState>, body: Bytes) -> Result<Json<Value>, 
             "backup too large",
         ));
     }
+    if body.is_empty() {
+        return Err(ApiError::bad("backup is empty"));
+    }
     let tmp = PathBuf::from(&s.cfg.server.data_dir)
         .join(format!("restore-{}.sqlite", uuid::Uuid::new_v4()));
     std::fs::write(&tmp, &body)?;
-    let result = (|| -> anyhow::Result<()> {
-        let candidate = Store::open(&tmp)?;
-        candidate.sessions(1)?;
-        s.store.restore(&tmp)?;
-        Ok(())
-    })();
+    let valid_backup = Store::open(&tmp).and_then(|candidate| candidate.sessions(1));
+    if valid_backup.is_err() {
+        std::fs::remove_file(&tmp)?;
+        return Err(ApiError::bad("invalid or corrupt backup database"));
+    }
+    let result = s.engine.restore_database(&tmp);
     std::fs::remove_file(&tmp)?;
     result?;
     s.store.trace("panel", "restore", "database restored");
@@ -592,11 +1023,14 @@ async fn restore(State(s): State<AppState>, body: Bytes) -> Result<Json<Value>, 
 #[derive(Debug)]
 pub struct ApiError(StatusCode, String);
 impl ApiError {
-    fn bad(s: &str) -> Self {
+    pub(crate) fn bad(s: &str) -> Self {
         Self(StatusCode::BAD_REQUEST, s.into())
     }
-    fn new(c: StatusCode, s: &str) -> Self {
+    pub(crate) fn new(c: StatusCode, s: &str) -> Self {
         Self(c, s.into())
+    }
+    pub(crate) fn conflict(s: &str) -> Self {
+        Self(StatusCode::CONFLICT, s.into())
     }
 }
 impl From<anyhow::Error> for ApiError {
@@ -631,6 +1065,334 @@ mod tests {
     fn token_hash_comparison_is_exact() {
         assert!(constant_eq("abc", "abc"));
         assert!(!constant_eq("abc", "abd"));
+    }
+
+    #[tokio::test]
+    async fn backup_restore_routes_reject_corrupt_and_empty_backup() {
+        let data = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.server.data_dir = data.path().to_string_lossy().into_owned();
+        let cfg = Arc::new(config);
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let id = store
+            .save_knowledge(&KnowledgeDraft {
+                question: "known entry".into(),
+                answer: "still present after a rejected restore".into(),
+                scope: KnowledgeScope::Shared,
+            })
+            .unwrap();
+        let app = router(
+            Engine::new(cfg.clone(), store.clone()).unwrap(),
+            cfg,
+            "a sufficiently long test token value",
+        );
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/restore")
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        "Bearer a sufficiently long test token value",
+                    )
+                    .body(Body::from("not a SQLite backup"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            store.knowledge(id).unwrap().unwrap().answer,
+            "still present after a rejected restore"
+        );
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/restore")
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        "Bearer a sufficiently long test token value",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            store.knowledge(id).unwrap().unwrap().answer,
+            "still present after a rejected restore"
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_rejects_current_version_database_missing_required_tables() {
+        let data = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.server.data_dir = data.path().to_string_lossy().into_owned();
+        let cfg = Arc::new(config);
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let id = store
+            .save_knowledge(&KnowledgeDraft {
+                question: "sentinel knowledge".into(),
+                answer: "must survive invalid restore".into(),
+                scope: KnowledgeScope::Shared,
+            })
+            .unwrap();
+        let app = router(
+            Engine::new(cfg.clone(), store.clone()).unwrap(),
+            cfg,
+            "a sufficiently long test token value",
+        );
+
+        let malformed = data.path().join("current-version-incomplete.sqlite");
+        {
+            let candidate = rusqlite::Connection::open(&malformed).unwrap();
+            candidate
+                .execute_batch(
+                    "CREATE TABLE messages(id INTEGER PRIMARY KEY,session TEXT NOT NULL,role TEXT NOT NULL,sender TEXT NOT NULL,content TEXT NOT NULL,created_at INTEGER NOT NULL);
+                     INSERT INTO messages VALUES(1,'private:partial','user','user','valid session probe',1);
+                     PRAGMA user_version=7;",
+                )
+                .unwrap();
+        }
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/restore")
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        "Bearer a sufficiently long test token value",
+                    )
+                    .body(Body::from(std::fs::read(malformed).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            store.knowledge(id).unwrap().unwrap().answer,
+            "must survive invalid restore"
+        );
+    }
+
+    #[tokio::test]
+    async fn backup_restore_routes_require_bearer_auth() {
+        let data = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.server.data_dir = data.path().to_string_lossy().into_owned();
+        let cfg = Arc::new(config);
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let app = router(
+            Engine::new(cfg.clone(), store).unwrap(),
+            cfg,
+            "a sufficiently long test token value",
+        );
+
+        for (method, uri) in [(Method::GET, "/api/backup"), (Method::POST, "/api/restore")] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn backup_restore_routes_roundtrip_domain_row() {
+        let data = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.server.data_dir = data.path().to_string_lossy().into_owned();
+        let cfg = Arc::new(config);
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let id = store
+            .save_knowledge(&KnowledgeDraft {
+                question: "backup roundtrip".into(),
+                answer: "restored answer".into(),
+                scope: KnowledgeScope::Shared,
+            })
+            .unwrap();
+        let app = router(
+            Engine::new(cfg.clone(), store.clone()).unwrap(),
+            cfg,
+            "a sufficiently long test token value",
+        );
+        let auth = "Bearer a sufficiently long test token value";
+
+        let backup = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/backup")
+                    .header(axum::http::header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(backup.status(), StatusCode::OK);
+        assert_eq!(
+            backup.headers()[axum::http::header::CONTENT_TYPE],
+            "application/vnd.sqlite3"
+        );
+        assert_eq!(
+            backup.headers()[axum::http::header::CONTENT_DISPOSITION],
+            "attachment; filename=dfybot-backup.sqlite"
+        );
+        let bytes = http_body_util::BodyExt::collect(backup.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert!(!bytes.is_empty());
+
+        assert!(store.delete_knowledge(id).unwrap());
+        assert!(store.knowledge(id).unwrap().is_none());
+        let restore = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/restore")
+                    .header(axum::http::header::AUTHORIZATION, auth)
+                    .header(axum::http::header::CONTENT_TYPE, "application/octet-stream")
+                    .body(Body::from(bytes))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(restore.status(), StatusCode::OK);
+        let restored: Value = serde_json::from_slice(
+            &http_body_util::BodyExt::collect(restore.into_body())
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(restored, json!({"ok": true}));
+        let row = store.knowledge(id).unwrap().unwrap();
+        assert_eq!(row.question, "backup roundtrip");
+        assert_eq!(row.answer, "restored answer");
+    }
+
+    #[tokio::test]
+    async fn backup_restore_routes_reject_oversized_upload() {
+        let data = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.server.data_dir = data.path().to_string_lossy().into_owned();
+        let cfg = Arc::new(config);
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let app = router(
+            Engine::new(cfg.clone(), store).unwrap(),
+            cfg,
+            "a sufficiently long test token value",
+        );
+        let chunk = Bytes::from(vec![0; 64 * 1024]);
+        let body = Body::from_stream(futures_util::stream::iter(
+            std::iter::repeat_with(move || Ok::<_, std::convert::Infallible>(chunk.clone()))
+                .take(4097),
+        ));
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/restore")
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        "Bearer a sufficiently long test token value",
+                    )
+                    .body(body)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn official_group_route_exposes_cursor_pages() {
+        let data = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.server.data_dir = data.path().to_string_lossy().into_owned();
+        let cfg = Arc::new(config);
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        for group in ["group-a", "group-b", "group-c"] {
+            store
+                .record_official_group_message(
+                    group,
+                    &format!("{group}-message"),
+                    "member",
+                    "member",
+                    now(),
+                )
+                .unwrap();
+        }
+        let app = router(
+            Engine::new(cfg.clone(), store).unwrap(),
+            cfg,
+            "a sufficiently long test token value",
+        );
+        let first = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/qq/groups?limit=2")
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        "Bearer a sufficiently long test token value",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let body = http_body_util::BodyExt::collect(first.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let first: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(first["groups"][0]["group_openid"], "group-a");
+        assert_eq!(first["groups"][1]["group_openid"], "group-b");
+        assert_eq!(first["next_cursor"], "group-b");
+
+        let second = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/qq/groups?limit=2&cursor=group-b")
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        "Bearer a sufficiently long test token value",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::OK);
+        let body = http_body_util::BodyExt::collect(second.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let second: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(second["groups"].as_array().unwrap().len(), 1);
+        assert_eq!(second["groups"][0]["group_openid"], "group-c");
+        assert!(second["next_cursor"].is_null());
     }
 
     #[tokio::test]
@@ -691,6 +1453,70 @@ mod tests {
             .to_bytes();
         let settings: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(settings["group_mode"], "mention");
+    }
+
+    #[tokio::test]
+    async fn api_responses_are_not_cached_without_changing_static_asset_headers() {
+        let cfg = Arc::new(Config::default());
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let app = router(
+            Engine::new(cfg.clone(), store).unwrap(),
+            cfg,
+            "a sufficiently long test token value",
+        );
+
+        let unauthorized = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            unauthorized.headers()[axum::http::header::CACHE_CONTROL],
+            "no-store"
+        );
+
+        let authorized = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/status")
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        "Bearer a sufficiently long test token value",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authorized.status(), StatusCode::OK);
+        assert_eq!(
+            authorized.headers()[axum::http::header::CACHE_CONTROL],
+            "no-store"
+        );
+
+        let stylesheet = app
+            .oneshot(
+                Request::builder()
+                    .uri("/panel.css")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stylesheet.status(), StatusCode::OK);
+        assert!(
+            stylesheet
+                .headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -816,6 +1642,308 @@ mod tests {
             serde_json::from_slice::<Value>(&bytes).unwrap()["imported"],
             1
         );
+    }
+
+    #[tokio::test]
+    async fn knowledge_api_keeps_shared_confirmation_and_import_atomicity() {
+        let cfg = Arc::new(Config::default());
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let engine = Engine::new(cfg.clone(), store).unwrap();
+        let app = router(engine, cfg, "a sufficiently long test token value");
+        let auth = "Bearer a sufficiently long test token value";
+
+        let created = app.clone().oneshot(Request::builder()
+            .method("POST").uri("/api/knowledge")
+            .header(axum::http::header::AUTHORIZATION, auth)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"question":"青竹配置","answer":"打开设置","scope":{"kind":"group","group_openid":"g1"}}"#)).unwrap())
+            .await.unwrap();
+        assert_eq!(created.status(), StatusCode::OK);
+        let created_json: Value = serde_json::from_slice(
+            &http_body_util::BodyExt::collect(created.into_body())
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        let id = created_json["id"].as_i64().unwrap();
+
+        let fetched = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/knowledge/{id}"))
+                    .header(axum::http::header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fetched.status(), StatusCode::OK);
+        let fetched_json: Value = serde_json::from_slice(
+            &http_body_util::BodyExt::collect(fetched.into_body())
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(fetched_json["scope"]["kind"], "group");
+        assert_eq!(fetched_json["question"], "青竹配置");
+        assert!(fetched_json.get("source_message_ids").is_none());
+
+        let unknown_field = app.clone().oneshot(Request::builder()
+            .method("POST").uri("/api/knowledge")
+            .header(axum::http::header::AUTHORIZATION, auth)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"question":"别名问题","answer":"答案","scope":{"kind":"group","group_openid":"g1"},"qq_number":"123"}"#)).unwrap())
+            .await.unwrap();
+        assert_eq!(unknown_field.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let unknown_scope_field = app.clone().oneshot(Request::builder()
+            .method("POST").uri("/api/knowledge")
+            .header(axum::http::header::AUTHORIZATION, auth)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"question":"错拼作用域","answer":"答案","scope":{"kind":"group","qq_number":"123"}}"#)).unwrap())
+            .await.unwrap();
+        assert_eq!(
+            unknown_scope_field.status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+
+        let empty_status_filter = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/knowledge?scope=shared&status=")
+                    .header(axum::http::header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_status_filter.status(), StatusCode::BAD_REQUEST);
+
+        let oversized_body = app.clone().oneshot(Request::builder()
+            .method("POST").uri("/api/knowledge")
+            .header(axum::http::header::AUTHORIZATION, auth)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(format!("{{\"question\":\"q\",\"answer\":\"{}\",\"scope\":{{\"kind\":\"shared\"}}}}", "x".repeat(40 * 1024)))).unwrap())
+            .await.unwrap();
+        assert_eq!(oversized_body.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let scope_change = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/knowledge/{id}/scope"))
+                    .header(axum::http::header::AUTHORIZATION, auth)
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"scope":{"kind":"shared"}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(scope_change.status(), StatusCode::BAD_REQUEST);
+
+        let second = app.clone().oneshot(Request::builder()
+            .method("POST").uri("/api/knowledge")
+            .header(axum::http::header::AUTHORIZATION, auth)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"question":"帮助方式","answer":"查看帮助页","scope":{"kind":"group","group_openid":"g1"}}"#)).unwrap())
+            .await.unwrap();
+        assert_eq!(second.status(), StatusCode::OK);
+        let second_json: Value = serde_json::from_slice(
+            &http_body_util::BodyExt::collect(second.into_body())
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        let second_id = second_json["id"].as_i64().unwrap();
+
+        let duplicate_edit = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/knowledge/{second_id}"))
+                    .header(axum::http::header::AUTHORIZATION, auth)
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"question":"青竹配置","answer":"覆盖答案"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(duplicate_edit.status(), StatusCode::CONFLICT);
+
+        let content_edit = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/knowledge/{second_id}"))
+                    .header(axum::http::header::AUTHORIZATION, auth)
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"question":"新的帮助方式","answer":"打开新版帮助页"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(content_edit.status(), StatusCode::OK);
+
+        let update_status = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/knowledge/{second_id}"))
+                    .header(axum::http::header::AUTHORIZATION, auth)
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"status":"disabled"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(update_status.status(), StatusCode::OK);
+        let fetched = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/knowledge/{second_id}"))
+                    .header(axum::http::header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let fetched_json: Value = serde_json::from_slice(
+            &http_body_util::BodyExt::collect(fetched.into_body())
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(fetched_json["status"], "disabled");
+        assert_eq!(fetched_json["question"], "新的帮助方式");
+        assert_eq!(fetched_json["answer"], "打开新版帮助页");
+
+        let exported = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/knowledge/export?scope=group%3Ag1")
+                    .header(axum::http::header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exported.status(), StatusCode::OK);
+        assert_eq!(
+            exported.headers()[axum::http::header::CONTENT_TYPE],
+            "application/json; charset=utf-8"
+        );
+        let exported: Value = serde_json::from_slice(
+            &http_body_util::BodyExt::collect(exported.into_body())
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(exported["entries"].as_array().unwrap().len(), 2);
+
+        let deleted = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/knowledge/{second_id}"))
+                    .header(axum::http::header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deleted.status(), StatusCode::OK);
+        let missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/knowledge/{second_id}"))
+                    .header(axum::http::header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        let imported = app.clone().oneshot(Request::builder()
+            .method("POST").uri("/api/knowledge/import")
+            .header(axum::http::header::AUTHORIZATION, auth)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"version":1,"entries":[{"question":"新问题","answer":"新答案","scope":{"kind":"shared"}},{"question":"青竹配置","answer":"duplicate","scope":{"kind":"group","group_openid":"g1"}}]}"#)).unwrap())
+            .await.unwrap();
+        assert_eq!(imported.status(), StatusCode::CONFLICT);
+
+        let list = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/knowledge?scope=shared")
+                    .header(axum::http::header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let entries: Value = serde_json::from_slice(
+            &http_body_util::BodyExt::collect(list.into_body())
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert!(entries.as_array().unwrap().is_empty());
+
+        let promoted = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/knowledge/{id}/scope"))
+                    .header(axum::http::header::AUTHORIZATION, auth)
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"scope":{"kind":"shared"},"confirm_shared":true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(promoted.status(), StatusCode::OK);
+        let list = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/knowledge?scope=shared")
+                    .header(axum::http::header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let entries: Value = serde_json::from_slice(
+            &http_body_util::BodyExt::collect(list.into_body())
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(entries.as_array().unwrap().len(), 1);
+        assert_eq!(entries[0]["id"], id);
     }
 
     #[test]

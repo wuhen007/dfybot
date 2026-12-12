@@ -66,18 +66,19 @@ async fn serve(path: PathBuf) -> Result<()> {
     let cfg = Arc::new(cfg);
     let db = PathBuf::from(&cfg.server.data_dir).join("aurabot.sqlite");
     let store = dfybot::store::Store::open(&db)?;
+    dfybot::model::import_legacy_profile(&store, &cfg)?;
     let engine = dfybot::engine::Engine::new(cfg.clone(), store.clone())?;
     engine.start_workers().await;
+    if cfg.official.enabled {
+        engine.start_official_group_worker().await;
+    }
     let stop = CancellationToken::new();
     let sched = tokio::spawn(dfybot::engine::run_scheduler(engine.clone(), stop.clone()));
     if cfg.onebot.enabled {
         tokio::spawn(dfybot::adapters::onebot::run(cfg.clone(), engine.clone()));
     }
     if cfg.official.enabled && cfg.official.transport == "websocket" {
-        tokio::spawn(dfybot::adapters::official::gateway(
-            cfg.clone(),
-            engine.clone(),
-        ));
+        tokio::spawn(dfybot::adapters::official::gateway(engine.clone()));
     }
     let router = dfybot::http::router(engine, cfg.clone(), &admin);
     let addr: std::net::SocketAddr = cfg.server.listen.parse()?;
