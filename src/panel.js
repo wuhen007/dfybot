@@ -821,15 +821,22 @@ async function models(content) {
   const temperature = input(draftValue('temperature', selected?.temperature ?? 0.7), { type: 'number', min: 0, max: 2, step: 0.1 });
   const passwordType = ['pass', 'word'].join('');
   const key = input(draftValue('apiKey', ''), { type: passwordType, autocomplete: `new-${passwordType}`, placeholder: selected?.key_configured ? '已配置；留空保持原密钥' : '只在此处写入，不会回显' });
-  const fetchedModelIds = draftValue('modelChoices', []);
+  let fetchedModelIds = draftValue('modelChoices', []);
   const modelChoices = select([
     ['', fetchedModelIds.length ? '选择上游模型…' : '先获取上游模型列表'],
     ...fetchedModelIds.map(modelId => [modelId, modelId])
   ], draftValue('selectedModel', ''));
   modelChoices.disabled = !fetchedModelIds.length;
+  let fetchModelsButton;
+  let catalogRestoreRevision = 0;
+  let catalogRestoreTimer;
+  let catalogIsCached = fetchedModelIds.length > 0;
   const clearModelChoices = () => {
+    fetchedModelIds = [];
+    catalogIsCached = false;
     modelChoices.replaceChildren(h('option', { value: '', text: '先获取上游模型列表' }));
     modelChoices.disabled = true;
+    if (fetchModelsButton) fetchModelsButton.textContent = '获取模型列表';
   };
   const tools = toggle('声明支持工具调用', draftValue('tools', !!selected?.capabilities?.tools));
   const vision = toggle('支持视觉输入', draftValue('vision', !!selected?.capabilities?.vision));
@@ -851,6 +858,37 @@ async function models(content) {
       selectedModel: modelChoices.value,
     };
   };
+  const setModelCatalog = (ids, cached) => {
+    fetchedModelIds = Array.isArray(ids) ? ids : [];
+    catalogIsCached = cached && fetchedModelIds.length > 0;
+    modelChoices.replaceChildren(
+      h('option', { value: '', text: fetchedModelIds.length ? '选择上游模型…' : '未找到可用模型' }),
+      ...fetchedModelIds.map(id => h('option', { value: id, text: id }))
+    );
+    modelChoices.disabled = !fetchedModelIds.length;
+    modelChoices.value = fetchedModelIds.includes(modelId.value.trim()) ? modelId.value.trim() : '';
+    if (fetchModelsButton) fetchModelsButton.textContent = catalogIsCached ? '刷新模型列表' : '获取模型列表';
+    saveModelDraft();
+  };
+  const restoreModelCatalog = async () => {
+    const revision = ++catalogRestoreRevision;
+    const params = new URLSearchParams();
+    if (selected && !baseUrlChanged) params.set('profile_id', selected.id);
+    if (baseUrl.value.trim() && (!selected || baseUrlChanged)) params.set('base_url', baseUrl.value.trim());
+    if (!params.toString()) return;
+    try {
+      const result = await api(`/models/catalog?${params.toString()}`);
+      if (revision !== catalogRestoreRevision || !result.cached) return;
+      setModelCatalog(result.models || [], true);
+    } catch (_) {
+      // A missing cache or temporary panel error should not block model editing.
+    }
+  };
+  const scheduleModelCatalogRestore = () => {
+    catalogRestoreRevision += 1;
+    clearTimeout(catalogRestoreTimer);
+    catalogRestoreTimer = setTimeout(() => { restoreModelCatalog(); }, 300);
+  };
   modelChoices.addEventListener('change', () => {
     if (modelChoices.value) modelId.value = modelChoices.value;
     saveModelDraft();
@@ -858,7 +896,6 @@ async function models(content) {
   modelId.addEventListener('input', () => { modelChoices.value = ''; saveModelDraft(); });
   [label, timeout, maxTokens, temperature].forEach(control => control.addEventListener('input', saveModelDraft));
   [tools[1], vision[1]].forEach(control => control.addEventListener('change', saveModelDraft));
-  let fetchModelsButton;
   fetchModelsButton = button('获取模型列表', async () => {
     const apiKey = key.value;
     const endpoint = baseUrl.value.trim();
@@ -873,20 +910,14 @@ async function models(content) {
       if (apiKey) request.api_key = apiKey;
       const result = await api('/models/catalog', { method: 'POST', body: JSON.stringify(request) });
       const ids = result.models || [];
-      modelChoices.replaceChildren(
-        h('option', { value: '', text: ids.length ? '选择上游模型…' : '未找到可用模型' }),
-        ...ids.map(id => h('option', { value: id, text: id }))
-      );
-      modelChoices.disabled = !ids.length;
-      modelChoices.value = ids.includes(modelId.value.trim()) ? modelId.value.trim() : '';
-      showToast(`已获取 ${ids.length} 个模型${result.truncated ? '（列表较长，已显示前 500 个）' : ''}`);
-      saveModelDraft();
+      setModelCatalog(ids, true);
+      showToast(`已获取并保存 ${ids.length} 个模型${result.truncated ? '（列表较长，已保存前 500 个）' : ''}`);
     } finally {
       fetchModelsButton.disabled = false;
       saveModelDraft();
     }
   });
-  key.addEventListener('input', () => { clearModelChoices(); saveModelDraft(); });
+  key.addEventListener('input', saveModelDraft);
   const modelIdPicker = h('div', { class: 'model-id-picker' }, [modelId, modelChoices, fetchModelsButton]);
   const endpointWarning = h('div', { class: 'field wide' }, [notice('circle-help', '更换端点后，留空 API Key 会继续使用现有密钥，并发送给新端点。若服务商不同，请确认此密钥可用于新服务商，或同时填写新密钥。')]);
   endpointWarning.classList.toggle('hidden', !selected);
@@ -905,13 +936,15 @@ async function models(content) {
     }
     setBaseUrlChanged(!selected || provider.value !== selected.provider);
     saveModelDraft();
+    scheduleModelCatalogRestore();
   });
   baseUrl.addEventListener('input', () => {
     clearModelChoices();
     setBaseUrlChanged(!selected || baseUrl.value.trim() !== (selectedPreset?.base_url || ''));
     saveModelDraft();
+    scheduleModelCatalogRestore();
   });
-  key.addEventListener('input', clearModelChoices);
+  restoreModelCatalog();
   const saveModelProfile = async () => {
     if ((!selected || baseUrlChanged) && !baseUrl.value.trim()) throw new Error('请填写完整的模型接口基础地址；服务端不会回传自定义接口路径');
     const path = selected ? `/models/${encodeURIComponent(selected.id)}` : '/models';
@@ -1066,6 +1099,31 @@ async function official(content) {
     const persistedJoinFresh = ['whitelist_unavailable', 'unavailable', 'available'].includes(persistedJoinStatus)
       && groupCapabilityFresh({ checked_at: persistedJoinCheckedAt }, persistedJoinTtl);
     const id = encodeURIComponent(selected.group_openid);
+    const learningSwitch = toggle('允许本群知识学习', selected.learning_enabled);
+    const moderationSwitch = toggle('启用本群群管理', selected.moderation_enabled);
+    async function saveGroupFeature(feature, control, label) {
+      const previous = !!selected[feature];
+      control.disabled = true;
+      try {
+        const saved = await api(`/qq/groups/${id}/settings`, {
+          method: 'PUT',
+          body: JSON.stringify({ [feature]: control.checked })
+        });
+        showToast(`${label}已${saved[feature] ? '开启' : '关闭'}`);
+        await render();
+      } catch (error) {
+        control.checked = previous;
+        throw error;
+      } finally {
+        control.disabled = false;
+      }
+    }
+    learningSwitch[1].addEventListener('change', guarded(() => saveGroupFeature('learning_enabled', learningSwitch[1], '本群知识学习')));
+    moderationSwitch[1].addEventListener('change', guarded(() => saveGroupFeature('moderation_enabled', moderationSwitch[1], '本群群管理')));
+    detail.push(section('群功能开关', [
+      h('div', { class: 'group-feature-switches' }, [learningSwitch[0], moderationSwitch[0]]),
+      notice('circle-help', '面板可切换机器人侧开关；QQ 全量消息接收授权仍需群主在 QQ 官方 Bot 中操作。')
+    ]));
     const candidateStatus = select([['pending', '待审'], ['approved', '已批准'], ['rejected', '已拒绝'], ['expired', '已过期']], state.officialCandidateStatus);
     state.officialCandidateStatus = candidateStatus.value;
     const selectedReadiness = groupLearningState(selected);
@@ -1284,17 +1342,17 @@ async function official(content) {
       field('成员 OpenID', memberOpenId), field('确认操作', erasePhrase), h('div', { class: 'form-footer' }, [erase])
     ])));
   }
-  content.append(
-    heading('QQ 群学习与群管理', '群状态、入群申请和群管审计仅供查看；面板可维护学习候选。'),
+  content.append(...[
+    heading('QQ 群学习与群管理', '可在面板切换各群的学习和群管开关，并维护学习候选。'),
     section('学习可用性', h('div', { class: 'connection-list' }, [
-      h('div', { class: 'connection-row' }, [h('div', { class: 'connection-copy' }, [h('strong', { text: '官方群渠道' }), h('span', { class: 'sub', text: connectionState === 'webhook_observed' ? 'Webhook 最近收到有效事件' : (state.data.official_connection?.transport ? `传输：${state.data.official_connection.transport}${state.data.official_connection?.checked === false ? ' · 最近状态尚未确认' : ''}` : '传输状态未知') })]), tag(!data.official_enabled ? '未启用' : connectionLabel, ['connected', 'webhook_observed'].includes(connectionState) ? 'green' : (connectionState === 'disconnected' ? 'red' : 'yellow'))]),
-      h('div', { class: 'connection-row' }, [h('div', { class: 'connection-copy' }, [h('strong', { text: '学习模型' }), h('span', { class: 'sub', text: learningModel ? `${learningModel.label} · ${learningModel.model_id}` : '没有已载入的活动运行时' })]), tag(learningModelReady ? '工具调用已验证' : '未就绪', learningModelReady ? 'green' : 'yellow')]),
-      h('div', { class: 'connection-row' }, [h('div', { class: 'connection-copy' }, [h('strong', { text: '观察回执容量' }), h('span', { class: 'sub', text: '全局 24 小时观察回执上限' })]), tag(receiptsFull ? '已满，停止新观察' : '可用', receiptsFull ? 'red' : 'green')])
+      h('div', { class: 'connection-row' }, [h('div', { class: 'connection-icon' }, [icon('bot')]), h('div', { class: 'connection-copy' }, [h('strong', { text: '官方群渠道' }), h('span', { class: 'sub', text: connectionState === 'webhook_observed' ? 'Webhook 最近收到有效事件' : (state.data.official_connection?.transport ? `传输：${state.data.official_connection.transport}${state.data.official_connection?.checked === false ? ' · 最近状态尚未确认' : ''}` : '传输状态未知') })]), tag(!data.official_enabled ? '未启用' : connectionLabel, ['connected', 'webhook_observed'].includes(connectionState) ? 'green' : (connectionState === 'disconnected' ? 'red' : 'yellow'))]),
+      h('div', { class: 'connection-row' }, [h('div', { class: 'connection-icon' }, [icon('brain')]), h('div', { class: 'connection-copy' }, [h('strong', { text: '学习模型' }), h('span', { class: 'sub', text: learningModel ? `${learningModel.label} · ${learningModel.model_id}` : '没有已载入的活动运行时' })]), tag(learningModelReady ? '工具调用已验证' : '未就绪', learningModelReady ? 'green' : 'yellow')]),
+      h('div', { class: 'connection-row' }, [h('div', { class: 'connection-icon' }, [icon('database')]), h('div', { class: 'connection-copy' }, [h('strong', { text: '观察回执容量' }), h('span', { class: 'sub', text: '全局 24 小时观察回执上限' })]), tag(receiptsFull ? '已满，停止新观察' : '可用', receiptsFull ? 'red' : 'green')])
     ])),
     data.observer_receipts_full ? section('观察降级', notice('circle-help', '全局学习观察回执达到容量上限。服务会暂停新观察事件，直到过期回执清理出空间。')) : null,
     section('已观察官方群', list), ...detail,
-    section('使用说明', notice('shield-check', '学习默认关闭，由本群群主通过 /dfybot 命令控制。普通观察仅用于短期内存上下文；模型处理的对话或学习问答会发给配置的服务商。学习候选只能由群主在原群预览、批准或拒绝；群管写操作由具备相应角色的成员在原群发起。'))
-  );
+    section('使用说明', notice('shield-check', '知识学习和群管开关可在面板或官方群内命令切换。全量消息接收授权仍需群主在 QQ 侧同意；普通观察仅用于短期内存上下文，模型处理的对话或学习问答会发给配置的服务商。学习候选只能由群主在原群预览、批准或拒绝；群管高风险操作仍需具备相应群角色的成员发起。'))
+  ].filter(Boolean));
 }
 
 async function stickers(content) {

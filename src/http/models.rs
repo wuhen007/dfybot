@@ -4,7 +4,7 @@ use crate::model::{
 };
 use axum::{
     Json,
-    extract::{Path, State, rejection::JsonRejection},
+    extract::{Path, Query, State, rejection::JsonRejection},
     http::{HeaderValue, StatusCode},
 };
 use serde::{Deserialize, Deserializer, Serialize};
@@ -23,6 +23,15 @@ pub(super) struct ModelListInput {
     base_url: Option<String>,
     #[serde(default)]
     api_key: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ModelCatalogQuery {
+    #[serde(default)]
+    profile_id: Option<String>,
+    #[serde(default)]
+    base_url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -162,6 +171,60 @@ pub(super) async fn models(State(state): State<AppState>) -> Result<Json<Value>,
     })))
 }
 
+pub(super) async fn cached_models(
+    State(state): State<AppState>,
+    Query(query): Query<ModelCatalogQuery>,
+) -> Result<Json<Value>, ApiError> {
+    if query.profile_id.as_deref().is_some_and(|id| !valid_id(id)) {
+        return Err(ApiError::bad("模型配置标识无效"));
+    }
+    if query.base_url.as_ref().is_some_and(|url| url.len() > 2048) {
+        return Err(ApiError::bad("接口地址过长"));
+    }
+    let endpoint = if let Some(base_url) = query.base_url.as_deref() {
+        Some(
+            validate_model_url(base_url.trim())
+                .map(normalize_model_base_url)
+                .map_err(|_| {
+                    ApiError::bad(
+                        "接口地址必须是有效的 HTTPS 地址，且不能包含账号、密码、查询参数或片段",
+                    )
+                })?,
+        )
+    } else if let Some(profile_id) = query.profile_id.as_deref() {
+        let Some(profile) = state
+            .store
+            .model_profiles()?
+            .into_iter()
+            .find(|profile| profile.id == profile_id)
+        else {
+            return Err(model_profile_not_found());
+        };
+        Some(normalize_model_base_url(
+            validate_model_url(&profile.base_url).map_err(|_| model_request_failed())?,
+        ))
+    } else {
+        return Ok(Json(
+            json!({"models": [], "truncated": false, "cached": false}),
+        ));
+    };
+    let Some(endpoint) = endpoint else {
+        return Ok(Json(
+            json!({"models": [], "truncated": false, "cached": false}),
+        ));
+    };
+    let cached = state.store.model_catalog(endpoint.as_str())?;
+    Ok(Json(match cached {
+        Some(catalog) => json!({
+            "models": catalog.model_ids,
+            "truncated": catalog.truncated,
+            "cached": true,
+            "updated_at": catalog.updated_at,
+        }),
+        None => json!({"models": [], "truncated": false, "cached": false}),
+    }))
+}
+
 pub(super) async fn discover_models(
     State(state): State<AppState>,
     payload: Result<Json<ModelListInput>, JsonRejection>,
@@ -195,6 +258,7 @@ pub(super) async fn discover_models(
         return Err(ApiError::bad("API Key 含有无效字符或长度超出限制"));
     }
 
+    let mut cache_endpoint = endpoint.clone();
     if let Some(profile_id) = input.profile_id.as_deref() {
         let Some(profile) = state
             .store
@@ -215,6 +279,9 @@ pub(super) async fn discover_models(
                 "更换接口地址后，请填写可用于该接口的 API Key",
             ));
         }
+        if cache_endpoint.is_none() {
+            cache_endpoint = Some(saved_endpoint);
+        }
     } else if endpoint.is_none() || api_key.is_none() {
         return Err(ApiError::bad("获取模型列表前，请填写接口地址和 API Key"));
     }
@@ -229,9 +296,17 @@ pub(super) async fn discover_models(
         )
         .await
         .map_err(map_model_catalog_error)?;
+    let cache_endpoint = cache_endpoint.ok_or_else(|| ApiError::bad("模型接口地址无效"))?;
+    let updated_at = state.store.save_model_catalog(
+        cache_endpoint.as_str(),
+        &catalog.model_ids,
+        catalog.truncated,
+    )?;
     Ok(Json(json!({
         "models": catalog.model_ids,
         "truncated": catalog.truncated,
+        "saved_locally": true,
+        "updated_at": updated_at,
     })))
 }
 

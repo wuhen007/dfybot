@@ -579,6 +579,7 @@ td .row-actions { min-width: max-content; }
 .connection-copy { display: grid; min-width: 0; gap: 4px; }
 .connection-copy strong { overflow: hidden; color: var(--ink); font-size: 12px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
 .connection-copy .sub { font-size: 11px; }
+.group-feature-switches { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
 
 /* 会话 */
 .session-layout { display: grid; grid-template-columns: minmax(230px, .68fr) minmax(0, 1.5fr); gap: 16px; align-items: start; }

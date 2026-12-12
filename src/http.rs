@@ -234,7 +234,8 @@ pub fn router(engine: Engine, cfg: Arc<Config>, token: &str) -> Router {
         )
         .route(
             "/api/models/catalog",
-            post(discover_models.layer(axum::extract::DefaultBodyLimit::max(16 * 1024))),
+            get(cached_models)
+                .post(discover_models.layer(axum::extract::DefaultBodyLimit::max(16 * 1024))),
         )
         .route(
             "/api/models/{id}",
@@ -253,7 +254,17 @@ pub fn router(engine: Engine, cfg: Arc<Config>, token: &str) -> Router {
         .route("/api/models/{id}/activate", post(activate_model))
         .route("/api/models/{id}/test", post(test_model))
         .route("/api/official/groups", get(official_groups))
+        .route(
+            "/api/official/groups/{group}/settings",
+            put(official_group_update_settings)
+                .layer(axum::extract::DefaultBodyLimit::max(4 * 1024)),
+        )
         .route("/api/qq/groups", get(official_groups))
+        .route(
+            "/api/qq/groups/{group}/settings",
+            put(official_group_update_settings)
+                .layer(axum::extract::DefaultBodyLimit::max(4 * 1024)),
+        )
         .route(
             "/api/official/groups/{group}/candidates",
             get(official_group_candidates),
@@ -1426,6 +1437,94 @@ mod tests {
         assert_eq!(second["groups"].as_array().unwrap().len(), 1);
         assert_eq!(second["groups"][0]["group_openid"], "group-c");
         assert!(second["next_cursor"].is_null());
+    }
+
+    #[tokio::test]
+    async fn official_group_settings_route_updates_learning_and_moderation_switches() {
+        let (cfg, _data) = isolated_test_config();
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        store
+            .record_official_group_message("group-settings", "message-1", "owner", "owner", now())
+            .unwrap();
+        let app = router(
+            Engine::new(cfg.clone(), store.clone()).unwrap(),
+            cfg,
+            "a sufficiently long test token value",
+        );
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/qq/groups/group-settings/settings")
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        "Bearer a sufficiently long test token value",
+                    )
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"learning_enabled":true,"moderation_enabled":true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(
+            &http_body_util::BodyExt::collect(response.into_body())
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(body["learning_enabled"], true);
+        assert_eq!(body["moderation_enabled"], true);
+        let settings = store.group_settings("group-settings").unwrap().unwrap();
+        assert!(settings.learning_enabled);
+        assert!(settings.moderation_enabled);
+    }
+
+    #[tokio::test]
+    async fn model_catalog_route_returns_saved_endpoint_catalog() {
+        let (cfg, _data) = isolated_test_config();
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        store
+            .save_model_catalog(
+                "https://api.example.com/v1",
+                &["model-a".to_owned(), "model-b".to_owned()],
+                true,
+            )
+            .unwrap();
+        let app = router(
+            Engine::new(cfg.clone(), store).unwrap(),
+            cfg,
+            "a sufficiently long test token value",
+        );
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/models/catalog?base_url=https://api.example.com/v1")
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        "Bearer a sufficiently long test token value",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(
+            &http_body_util::BodyExt::collect(response.into_body())
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(body["cached"], true);
+        assert_eq!(body["truncated"], true);
+        assert_eq!(body["models"], json!(["model-a", "model-b"]));
     }
 
     #[tokio::test]

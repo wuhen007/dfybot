@@ -51,6 +51,13 @@ pub(super) struct ErasureRequest {
 pub(super) struct GroupJoinPageInput {
     cursor: Option<String>,
 }
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct OfficialGroupSettingsUpdate {
+    learning_enabled: Option<bool>,
+    moderation_enabled: Option<bool>,
+}
 #[derive(Debug, Serialize)]
 struct GroupJoinPageItem {
     member_openid: String,
@@ -95,6 +102,43 @@ pub(super) async fn official_groups(
         "official_enabled":state.cfg.official.enabled,
         "learning_model":learning_model,
         "official_connection":official_connection,
+    })))
+}
+
+pub(super) async fn official_group_update_settings(
+    State(state): State<AppState>,
+    Path(group): Path<String>,
+    Json(input): Json<OfficialGroupSettingsUpdate>,
+) -> Result<Json<Value>, super::ApiError> {
+    validate_openid(&group, "group_openid")?;
+    if input.learning_enabled.is_none() && input.moderation_enabled.is_none() {
+        return Err(super::ApiError::bad("请至少指定一个群功能开关"));
+    }
+    if !state.store.official_group_seen(&group)? {
+        return Err(super::ApiError::new(
+            StatusCode::NOT_FOUND,
+            "official group has not been observed",
+        ));
+    }
+    if let Some(enabled) = input.learning_enabled {
+        state
+            .store
+            .set_group_feature_enabled(&group, true, enabled)?;
+    }
+    if let Some(enabled) = input.moderation_enabled {
+        state
+            .store
+            .set_group_feature_enabled(&group, false, enabled)?;
+    }
+    let settings = state
+        .store
+        .group_settings(&group)?
+        .ok_or_else(|| super::ApiError::bad("群设置暂不可用"))?;
+    Ok(Json(json!({
+        "group_openid":group,
+        "learning_enabled":settings.learning_enabled,
+        "moderation_enabled":settings.moderation_enabled,
+        "updated_at":settings.updated_at,
     })))
 }
 

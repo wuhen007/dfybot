@@ -16,7 +16,7 @@ use std::{
     },
 };
 
-pub const LATEST_SCHEMA_VERSION: i64 = 8;
+pub const LATEST_SCHEMA_VERSION: i64 = 9;
 pub(crate) const MAX_KNOWLEDGE_ARCHIVE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_KNOWLEDGE_CANDIDATES: usize = 100;
 const MAX_KNOWLEDGE_QUERY_TERMS: usize = 64;
@@ -273,6 +273,17 @@ pub struct StoredModelProfile {
     pub secret_ref: String,
     pub enabled: bool,
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredModelCatalog {
+    pub model_ids: Vec<String>,
+    pub truncated: bool,
+    pub updated_at: i64,
+}
+
+fn model_catalog_endpoint_hash(base_url: &str) -> String {
+    format!("{:x}", Sha256::digest(base_url.as_bytes()))
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -687,6 +698,75 @@ impl Store {
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
+    }
+    pub fn model_catalog(&self, base_url: &str) -> Result<Option<StoredModelCatalog>> {
+        let endpoint_hash = model_catalog_endpoint_hash(base_url);
+        let db = self.db();
+        let saved = db
+            .query_row(
+                "SELECT models_json,truncated,updated_at FROM model_catalog_cache WHERE endpoint_hash=?1",
+                [endpoint_hash],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, bool>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        saved
+            .map(|(models_json, truncated, updated_at)| {
+                let model_ids: Vec<String> = serde_json::from_str(&models_json)?;
+                if model_ids.is_empty()
+                    || model_ids.len() > 500
+                    || model_ids
+                        .iter()
+                        .any(|id| id.is_empty() || id.chars().count() > 200)
+                {
+                    anyhow::bail!("saved model catalog is invalid");
+                }
+                Ok(StoredModelCatalog {
+                    model_ids,
+                    truncated,
+                    updated_at,
+                })
+            })
+            .transpose()
+    }
+    pub fn save_model_catalog(
+        &self,
+        base_url: &str,
+        model_ids: &[String],
+        truncated: bool,
+    ) -> Result<i64> {
+        if model_ids.is_empty()
+            || model_ids.len() > 500
+            || model_ids
+                .iter()
+                .any(|id| id.is_empty() || id.chars().count() > 200)
+        {
+            anyhow::bail!("model catalog is invalid");
+        }
+        let endpoint_hash = model_catalog_endpoint_hash(base_url);
+        let models_json = serde_json::to_string(model_ids)?;
+        let updated_at = now();
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute(
+            "INSERT INTO model_catalog_cache(endpoint_hash,models_json,truncated,updated_at)
+             VALUES(?1,?2,?3,?4)
+             ON CONFLICT(endpoint_hash) DO UPDATE SET models_json=excluded.models_json,truncated=excluded.truncated,updated_at=excluded.updated_at",
+            params![endpoint_hash, models_json, truncated, updated_at],
+        )?;
+        tx.execute(
+            "DELETE FROM model_catalog_cache WHERE endpoint_hash IN (
+                SELECT endpoint_hash FROM model_catalog_cache ORDER BY updated_at DESC LIMIT -1 OFFSET 100
+             )",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(updated_at)
     }
     pub fn active_model_profile_id(&self) -> Result<Option<String>> {
         Ok(self
@@ -3827,6 +3907,12 @@ fn migrate_schema(db: &mut Connection) -> Result<()> {
             updated_at INTEGER NOT NULL
          );
          CREATE TABLE IF NOT EXISTS model_runtime_state(id INTEGER PRIMARY KEY CHECK(id=1),active_profile_id TEXT REFERENCES model_profiles(id) ON DELETE RESTRICT,updated_at INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS model_catalog_cache(
+            endpoint_hash TEXT PRIMARY KEY,
+            models_json TEXT NOT NULL,
+            truncated INTEGER NOT NULL CHECK(truncated IN (0,1)),
+            updated_at INTEGER NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS knowledge(
             id INTEGER PRIMARY KEY,
             scope_kind TEXT NOT NULL CHECK(scope_kind IN ('group','shared')),
@@ -4007,6 +4093,7 @@ fn validate_current_schema(db: &Connection) -> Result<()> {
         "SELECT session,last_regular_at,next_goal,last_night_day FROM proactive_state LIMIT 0",
         "SELECT id,label,protocol,base_url,model_id,timeout_secs,max_tokens,temperature,capabilities_json,secret_ref,enabled,updated_at FROM model_profiles LIMIT 0",
         "SELECT id,active_profile_id,updated_at FROM model_runtime_state LIMIT 0",
+        "SELECT endpoint_hash,models_json,truncated,updated_at FROM model_catalog_cache LIMIT 0",
         "SELECT id,scope_kind,group_openid,question,answer,normalized_question,source_candidate_id,source_message_ids_json,status,created_at,updated_at,version FROM knowledge LIMIT 0",
         "SELECT id,group_openid,questioner_openid,question,answer,question_message_id,answer_message_ids_json,answerer_openids_json,status,version,created_at,expires_at,reviewed_at,reviewer_openid,reviewer_message_id,rejection_reason FROM learning_candidates LIMIT 0",
         "SELECT candidate_id,group_openid,member_openid,source_role FROM learning_candidate_members LIMIT 0",
@@ -5477,6 +5564,35 @@ mod tests {
         assert_eq!(store.active_model_profile_id().unwrap(), None);
         assert!(store.delete_model_profile("p1").unwrap());
         assert_eq!(store.model_profiles().unwrap().len(), 48);
+    }
+
+    #[test]
+    fn model_catalog_cache_is_scoped_to_endpoint_and_preserves_truncation() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let models = vec!["model-a".to_owned(), "model-b".to_owned()];
+
+        let updated_at = store
+            .save_model_catalog("https://api.example.com/v1", &models, true)
+            .unwrap();
+        let cached = store
+            .model_catalog("https://api.example.com/v1")
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(cached.model_ids, models);
+        assert!(cached.truncated);
+        assert_eq!(cached.updated_at, updated_at);
+        assert!(
+            store
+                .model_catalog("https://other.example.com/v1")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .save_model_catalog("https://api.example.com/v1", &[], false)
+                .is_err()
+        );
     }
 
     #[test]
