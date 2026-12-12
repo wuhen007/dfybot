@@ -1131,6 +1131,7 @@ mod tests {
             while std::time::Instant::now() < first_request_deadline {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
                         stream
                             .set_read_timeout(Some(Duration::from_secs(1)))
                             .unwrap();
@@ -1169,7 +1170,10 @@ mod tests {
                 while std::time::Instant::now() < observation_deadline {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                            stream.set_nonblocking(false).unwrap();
+                            stream
+                                .set_read_timeout(Some(Duration::from_secs(1)))
+                                .unwrap();
                             let mut request = Vec::new();
                             loop {
                                 match stream.read(&mut chunk) {

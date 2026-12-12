@@ -6,6 +6,7 @@ pub mod knowledge;
 pub mod learning;
 pub mod model;
 pub mod moderation;
+pub mod retrieval;
 pub mod store;
 pub mod types;
 pub mod voice;

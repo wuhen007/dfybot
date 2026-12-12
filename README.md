@@ -82,7 +82,7 @@ The QQ Groups page only displays groups already observed by the service, their l
 
 All model calls, including ordinary conversation, receive only the configured message context and relevant retrieved knowledge for that session. A short-lived learning extraction may also send the bounded question and observed answer text to the active model provider. Select a provider preset or enter a custom OpenAI-compatible Base URL and model profile, save its API key, test it, then activate it on the Models page. Presets cover OpenAI, DeepSeek, Qwen, Zhipu, Kimi, SiliconFlow and OpenRouter; they supply common endpoints, while you choose the model name supported by the provider.
 
-QQ management commands require a trusted official group event and per-action role checks. Dangerous actions require a second command from the same operator. Platform permissions and allowlisted API availability still apply. Join requests are read manually in pages of at most 50 entries, with one read every ten seconds per group and panel admin token. Permission denials and unavailable allowlisted endpoints show their platform error code and use the server's capability-cache window to suppress duplicate requests; connection and other transient failures remain unknown rather than being presented as confirmed permission states. Only groups and actions the service has seen are shown; the panel does not accept an operator ID or proxy write actions.
+QQ management commands require a trusted official group event and per-action role checks. Dangerous actions require a second command from the same operator. Platform permissions and allowlisted API availability still apply. Join requests are read manually in pages of at most 50 entries, with one read every ten seconds per group and panel admin token. QQ's join-request endpoint also has a process-wide cooldown shared across groups; when QQ or the local endpoint rate-limits a read, the panel preserves the current results and waits for the longer retry interval before enabling a manual retry. Rate limiting does not change the cached capability state. Permission denials and unavailable allowlisted endpoints show their platform error code and use the server's capability-cache window to suppress duplicate requests; connection and other transient failures remain unknown rather than being presented as confirmed permission states. Only groups and actions the service has seen are shown; the panel does not accept an operator ID or proxy write actions.
 
 The QQ role requirements for in-group actions are:
 
@@ -104,6 +104,30 @@ Before enabling learning, tell group members that official full-message events m
 Connection testing uses a minimal prompt that contains no chat history. A successful check means the configured endpoint accepted the compatible request; profiles declaring tool support also report whether a tool-call request was verified. Unknown-answer learning requires tool support and successful tool verification. The result reports success, latency, model, a bounded error class and tool verification state, never the key, provider error body or prompt. It does not prove vision support or validate a live QQ conversation.
 
 For learning-data erasure, enter the group OpenID and the member OpenID that appeared as a questioner or answerer, then confirm the separate action. The deletion counts cover candidates, derived knowledge and source links in that group. It does not remove chat transcripts, personal memories, general traces or moderation audit. Join-request viewing is read-only, limited to 50 entries per page and only available when the bot has the corresponding platform capability; approval or rejection remains an explicit in-group command.
+
+## Long-term memory behavior
+
+Automatic extraction runs after a generated private-chat reply is saved and groups complete user/assistant turns. It waits for four turns by default; the panel setting `memory_extract_every` accepts values from 1 to 20. Group and proactive messages never start automatic extraction.
+
+`chat.memory_permission` controls both automatic extraction and explicit memory writes:
+
+| Setting | Behavior |
+| --- | --- |
+| `off` | Disable background extraction and explicit memory writes |
+| `owner_private` | Extract only the owner's private chats and store the result in the shared `*` scope; it is visible only where the owner's private scope permits it |
+| `everyone` | Extract private chats into their exact session scope |
+
+Memory search uses a SQLite FTS5 lexical index with Chinese bigram tokenization and BM25 ranking. `chat.memory_recall = 0` disables automatic memory injection into the prompt, while the model's explicit `search_memory` tool remains available and returns at most 10 results. Automatic injection is bounded to six memories and does not include source-message text.
+
+Optional semantic retrieval is controlled by `[retrieval]` in `config.toml`; `retrieval.enabled` defaults to `false`, so existing configurations continue to use lexical FTS. When enabled, each memory's `subject` and `text` are embedded and the resulting vectors are stored in SQLite. The current question is embedded only for that retrieval request and is not persisted. Retrieval is filtered by the existing session/shared-memory visibility rules before candidates are reranked.
+
+The defaults point at SiliconFlow with embedding model `BAAI/bge-m3` and `retrieval.embedding.dimensions = 1024` (accepted range: 1 through 4096); this value must match the vector size returned by the embedding service. Only SiliconFlow `Qwen/Qwen3-*` models currently receive a `dimensions` request parameter. Configure other services and models with their native output dimension. The default reranker is `BAAI/bge-reranker-v2-m3`; SiliconFlow currently lists it as free, but that listing is not a durable quota or SLA promise. `AURABOT_RETRIEVAL_KEY` is the default API-key environment variable for both services; set `retrieval.embedding.api_key_env` or `retrieval.reranker.api_key_env` to override it. Custom endpoints and models are configured with `retrieval.embedding.base_url`, `retrieval.embedding.model`, `retrieval.reranker.base_url` and `retrieval.reranker.model`. Semantic retrieval settings are read from `config.toml`; they are not editable in the web panel. The Memory page still manages memories and their source previews, and its memory-recall setting controls automatic injection independently of whether semantic retrieval is enabled.
+
+Automatic recall and explicit `search_memory` calls wait for semantic reranking, with a configurable timeout of 1–3 seconds and a hard cap of 3 seconds. If reranking fails, the RRF hybrid order is retained; if query embedding fails or there are no valid stored-vector candidates, retrieval uses the existing SQLite FTS5/BM25 results. The background worker regenerates vectors when the embedding model, endpoint or dimensions change. Memory capacity may be configured up to 100,000 entries; vector lookup performs an exact scan at that scale, which is a known latency caveat.
+
+Sources are references rather than copied transcripts: the server stores the originating session, message ID, role, timestamp and a content hash. The management panel can request a dynamic preview of up to 300 characters while the original message still exists; after it is cleaned up, the source remains only as metadata. Forgetting a session removes its source references while retaining a shared memory that may have other sources.
+
+The service includes compatible model profiles, a separate scoped knowledge base with bounded RAG, optional official QQ group learning with same-group owner review, and QQ group-management commands. Semantic retrieval for personal long-term memory is separately configured in `[retrieval]` in `config.toml`; the panel's Memory page manages memories, recall settings and source previews, not embedding or reranker settings.
 
 ## Channels
 
@@ -188,7 +212,7 @@ Loopback addresses may use HTTP; remote server URLs require HTTPS.
 
 ## Verification and limits
 
-Local verification of these features passed: formatting checks, the Rust test suite, the release server build and browser smoke tests against a temporary SQLite database. The browser checks covered sign-in, group pagination and audit display, join-request cooldown and cache behavior using mocked responses, and a single-scope knowledge export/import through the local management API. The desktop pet is built and verified separately.
+After merging the current `main`, verification passed for 260 Rust tests, formatting and diff checks, panel JavaScript syntax, and the release server build. An isolated browser smoke run against a temporary SQLite database also passed: it covered sign-in, all 12 pages, 101-group pagination and audit display, simulated join-request rate limits and overlapping cooldowns, preservation of unsaved drafts, and a single-scope knowledge export/import round trip. The smoke run attempted no external requests and did not connect to QQ or OneBot. The desktop pet was built and verified separately in earlier work.
 
 Live QQ testing is still pending. A configured QQ sandbox bot is needed to verify Gateway/Webhook delivery, owner roles, authorization for full group messages, message and media delivery, and access to each moderation API. OneBot and official QQ C2C voice output also need validation with a local SILK encoder. Local and simulated tests do not establish which capabilities QQ has granted to a bot account.
 

@@ -31,7 +31,7 @@ hex = "0.4"
 png = { version = "0.18", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "stream"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_SystemServices"] }
-rusqlite = { version = "0.32", features = ["bundled", "backup", "serialize"] }
+rusqlite = { version = "0.32", features = ["bundled", "backup", "serialize", "hooks"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
