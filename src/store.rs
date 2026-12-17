@@ -16,13 +16,15 @@ use std::{
     },
 };
 
-pub const LATEST_SCHEMA_VERSION: i64 = 9;
+pub const LATEST_SCHEMA_VERSION: i64 = 10;
 pub(crate) const MAX_KNOWLEDGE_ARCHIVE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_KNOWLEDGE_CANDIDATES: usize = 100;
 const MAX_KNOWLEDGE_QUERY_TERMS: usize = 64;
 const MAX_MODERATION_PRUNE_BATCH: usize = 500;
 const CONFIRMATION_RETENTION_SECS: i64 = 86_400;
 const MODERATION_AUDIT_RETENTION_SECS: i64 = 365 * 86_400;
+const MEMBER_EVENT_RECEIPT_CAPACITY: i64 = 100_000;
+const MEMBER_EVENT_RECEIPT_PRUNE_BATCH: i64 = 500;
 
 #[derive(Clone)]
 pub struct Store(Arc<Mutex<Connection>>);
@@ -474,6 +476,8 @@ pub struct StoredGroupSettings {
     pub last_full_message_at: Option<i64>,
     pub recv_mode: Option<String>,
     pub capability_json: String,
+    pub welcome_enabled: bool,
+    pub welcome_template: String,
     pub updated_at: i64,
 }
 
@@ -826,10 +830,10 @@ impl Store {
             params![settings.group_openid, settings.updated_at],
         )?;
         tx.execute(
-            "INSERT INTO group_settings(group_openid,learning_enabled,moderation_enabled,last_full_message_at,recv_mode,capability_json,updated_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7)
-             ON CONFLICT(group_openid) DO UPDATE SET learning_enabled=excluded.learning_enabled,moderation_enabled=excluded.moderation_enabled,last_full_message_at=excluded.last_full_message_at,recv_mode=excluded.recv_mode,capability_json=excluded.capability_json,updated_at=excluded.updated_at",
-            params![settings.group_openid,settings.learning_enabled,settings.moderation_enabled,settings.last_full_message_at,settings.recv_mode,settings.capability_json,settings.updated_at],
+            "INSERT INTO group_settings(group_openid,learning_enabled,moderation_enabled,last_full_message_at,recv_mode,capability_json,welcome_enabled,welcome_template,updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(group_openid) DO UPDATE SET learning_enabled=excluded.learning_enabled,moderation_enabled=excluded.moderation_enabled,last_full_message_at=excluded.last_full_message_at,recv_mode=excluded.recv_mode,capability_json=excluded.capability_json,welcome_enabled=excluded.welcome_enabled,welcome_template=excluded.welcome_template,updated_at=excluded.updated_at",
+            params![settings.group_openid,settings.learning_enabled,settings.moderation_enabled,settings.last_full_message_at,settings.recv_mode,settings.capability_json,settings.welcome_enabled,settings.welcome_template,settings.updated_at],
         )?;
         tx.commit()?;
         Ok(())
@@ -838,7 +842,7 @@ impl Store {
         Ok(self
             .db()
             .query_row(
-                "SELECT group_openid,learning_enabled,moderation_enabled,last_full_message_at,recv_mode,capability_json,updated_at FROM group_settings WHERE group_openid=?1",
+                "SELECT group_openid,learning_enabled,moderation_enabled,last_full_message_at,recv_mode,capability_json,welcome_enabled,welcome_template,updated_at FROM group_settings WHERE group_openid=?1",
                 [group_openid],
                 |row| {
                     Ok(StoredGroupSettings {
@@ -848,11 +852,34 @@ impl Store {
                         last_full_message_at: row.get(3)?,
                         recv_mode: row.get(4)?,
                         capability_json: row.get(5)?,
-                        updated_at: row.get(6)?,
+                        welcome_enabled: row.get(6)?,
+                        welcome_template: row.get(7)?,
+                        updated_at: row.get(8)?,
                     })
                 },
             )
             .optional()?)
+    }
+    pub fn set_group_welcome(
+        &self,
+        group_openid: &str,
+        enabled: bool,
+        template: &str,
+    ) -> Result<()> {
+        let db = self.db();
+        db.execute(
+            "INSERT INTO group_settings(group_openid,welcome_enabled,welcome_template,updated_at) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(group_openid) DO UPDATE SET welcome_enabled=excluded.welcome_enabled,welcome_template=excluded.welcome_template,updated_at=excluded.updated_at",
+            params![group_openid, enabled, template, now()],
+        )?;
+        Ok(())
+    }
+    pub fn group_welcome(&self, group_openid: &str) -> Result<(bool, String)> {
+        Ok(self.db().query_row(
+            "SELECT COALESCE(welcome_enabled,0),COALESCE(welcome_template,'') FROM group_settings WHERE group_openid=?1",
+            [group_openid],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?.unwrap_or((false, String::new())))
     }
     pub fn official_group_seen(&self, group_openid: &str) -> Result<bool> {
         Ok(self.db().query_row(
@@ -937,6 +964,116 @@ impl Store {
             |row| row.get(0),
         )?)
     }
+    /// Atomically claims one official member event. Member-add claims are
+    /// limited to 20 per minute and 1,000 per rolling 24 hours per group.
+    pub fn claim_member_event_receipt(
+        &self,
+        dedupe_key: &str,
+        group_openid: &str,
+        event_kind: &str,
+        member_openid: &str,
+        welcome_attempt: bool,
+        claimed_at: i64,
+        expires_at: i64,
+    ) -> Result<bool> {
+        if expires_at <= claimed_at {
+            anyhow::bail!("member event receipt expiration must be after claim time");
+        }
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute(
+            "DELETE FROM member_event_receipts WHERE rowid IN (SELECT rowid FROM member_event_receipts WHERE expires_at<=?1 ORDER BY expires_at LIMIT ?2)",
+            params![claimed_at, MEMBER_EVENT_RECEIPT_PRUNE_BATCH],
+        )?;
+        tx.execute(
+            "DELETE FROM member_event_receipts WHERE dedupe_key=?1 AND group_openid=?2 AND event_kind=?3 AND member_openid=?4 AND expires_at<=?5",
+            params![dedupe_key, group_openid, event_kind, member_openid, claimed_at],
+        )?;
+        let duplicate: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM member_event_receipts WHERE dedupe_key=?1 AND group_openid=?2 AND event_kind=?3 AND member_openid=?4)",
+            params![dedupe_key, group_openid, event_kind, member_openid],
+            |row| row.get(0),
+        )?;
+        if duplicate {
+            tx.commit()?;
+            return Ok(false);
+        }
+        let count: i64 = tx.query_row("SELECT COUNT(*) FROM member_event_receipts", [], |row| {
+            row.get(0)
+        })?;
+        if count >= MEMBER_EVENT_RECEIPT_CAPACITY {
+            tx.commit()?;
+            return Ok(false);
+        }
+        if event_kind == "GROUP_MEMBER_ADD" && welcome_attempt {
+            let minute_count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM member_event_receipts WHERE group_openid=?1 AND event_kind='GROUP_MEMBER_ADD' AND welcome_status=1 AND claimed_at>?2 AND claimed_at<=?3",
+                params![group_openid, claimed_at.saturating_sub(60), claimed_at], |row| row.get(0))?;
+            let day_count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM member_event_receipts WHERE group_openid=?1 AND event_kind='GROUP_MEMBER_ADD' AND welcome_status=1 AND claimed_at>?2 AND claimed_at<=?3",
+                params![group_openid, claimed_at.saturating_sub(86_400), claimed_at], |row| row.get(0))?;
+            if minute_count >= 20 || day_count >= 1_000 {
+                // Persist the dropped event too, so a duplicate delivery cannot
+                // become a delayed welcome after the rolling window clears.
+                tx.execute(
+                    "INSERT INTO member_event_receipts(dedupe_key,group_openid,event_kind,member_openid,claimed_at,expires_at,welcome_status) VALUES(?1,?2,?3,?4,?5,?6,2)",
+                    params![dedupe_key, group_openid, event_kind, member_openid, claimed_at, expires_at],
+                )?;
+                tx.commit()?;
+                return Ok(false);
+            }
+        }
+        tx.execute(
+            "INSERT INTO member_event_receipts(dedupe_key,group_openid,event_kind,member_openid,claimed_at,expires_at,welcome_status) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![dedupe_key, group_openid, event_kind, member_openid, claimed_at, expires_at, event_kind == "GROUP_MEMBER_ADD" && welcome_attempt],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+    /// Reserves a welcome send for a previously deduplicated member-add event.
+    /// Status 1 counts toward rolling limits; status 2 records a dropped event.
+    pub fn claim_member_welcome_send(
+        &self,
+        dedupe_key: &str,
+        group_openid: &str,
+        member_openid: &str,
+        claimed_at: i64,
+    ) -> Result<bool> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute(
+            "DELETE FROM member_event_receipts WHERE rowid IN (SELECT rowid FROM member_event_receipts WHERE expires_at<=?1 ORDER BY expires_at LIMIT ?2)",
+            params![claimed_at, MEMBER_EVENT_RECEIPT_PRUNE_BATCH],
+        )?;
+        let status: Option<i64> = tx
+            .query_row(
+                "SELECT welcome_status FROM member_event_receipts WHERE dedupe_key=?1 AND group_openid=?2 AND event_kind='GROUP_MEMBER_ADD' AND member_openid=?3 AND expires_at>?4",
+                params![dedupe_key, group_openid, member_openid, claimed_at],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if status != Some(0) {
+            tx.commit()?;
+            return Ok(false);
+        }
+        let minute_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM member_event_receipts WHERE group_openid=?1 AND event_kind='GROUP_MEMBER_ADD' AND welcome_status=1 AND claimed_at>?2 AND claimed_at<=?3",
+            params![group_openid, claimed_at.saturating_sub(60), claimed_at],
+            |row| row.get(0),
+        )?;
+        let day_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM member_event_receipts WHERE group_openid=?1 AND event_kind='GROUP_MEMBER_ADD' AND welcome_status=1 AND claimed_at>?2 AND claimed_at<=?3",
+            params![group_openid, claimed_at.saturating_sub(86_400), claimed_at],
+            |row| row.get(0),
+        )?;
+        let allowed = minute_count < 20 && day_count < 1_000;
+        tx.execute(
+            "UPDATE member_event_receipts SET welcome_status=?5,claimed_at=?6 WHERE dedupe_key=?1 AND group_openid=?2 AND event_kind='GROUP_MEMBER_ADD' AND member_openid=?3 AND welcome_status=0 AND expires_at>?4",
+            params![dedupe_key, group_openid, member_openid, claimed_at, if allowed { 1 } else { 2 }, claimed_at],
+        )?;
+        tx.commit()?;
+        Ok(allowed)
+    }
     pub fn group_pending_candidate_counts(&self) -> Result<HashMap<String, usize>> {
         let db = self.db();
         let mut stmt = db.prepare(
@@ -977,6 +1114,7 @@ impl Store {
                 "bot_member_role",
                 "recv_msg_setting",
                 "allow_proactive_msg",
+                "admin_permissions",
                 "joined_at",
                 "checked_at",
                 "error_code",
@@ -1090,7 +1228,7 @@ impl Store {
         let page_size = limit.clamp(1, 100);
         let db = self.db();
         let mut stmt = db.prepare(
-            "SELECT r.group_openid,COALESCE(s.learning_enabled,0),COALESCE(s.moderation_enabled,0),s.last_full_message_at,s.recv_mode,COALESCE(s.capability_json,'{}'),COALESCE(s.updated_at,r.last_seen_at)
+            "SELECT r.group_openid,COALESCE(s.learning_enabled,0),COALESCE(s.moderation_enabled,0),s.last_full_message_at,s.recv_mode,COALESCE(s.capability_json,'{}'),COALESCE(s.welcome_enabled,0),COALESCE(s.welcome_template,''),COALESCE(s.updated_at,r.last_seen_at)
              FROM group_registry r LEFT JOIN group_settings s ON s.group_openid=r.group_openid
              WHERE (?1 IS NULL OR r.group_openid>?1)
              ORDER BY r.group_openid LIMIT ?2",
@@ -1104,7 +1242,9 @@ impl Store {
                     last_full_message_at: row.get(3)?,
                     recv_mode: row.get(4)?,
                     capability_json: row.get(5)?,
-                    updated_at: row.get(6)?,
+                    welcome_enabled: row.get(6)?,
+                    welcome_template: row.get(7)?,
+                    updated_at: row.get(8)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -3972,10 +4112,15 @@ fn migrate_schema(db: &mut Connection) -> Result<()> {
             last_full_message_at INTEGER,
             recv_mode TEXT,
             capability_json TEXT NOT NULL DEFAULT '{}',
+            welcome_enabled INTEGER NOT NULL DEFAULT 0,
+            welcome_template TEXT NOT NULL DEFAULT '',
             updated_at INTEGER NOT NULL
          );
          CREATE TABLE IF NOT EXISTS group_registry(group_openid TEXT PRIMARY KEY,first_seen_at INTEGER NOT NULL,last_seen_at INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS group_event_receipts(event_key TEXT PRIMARY KEY,group_openid TEXT NOT NULL,message_id TEXT NOT NULL,event_kind TEXT NOT NULL,expires_at INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS member_event_receipts(dedupe_key TEXT NOT NULL,group_openid TEXT NOT NULL,event_kind TEXT NOT NULL,member_openid TEXT NOT NULL,claimed_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,welcome_status INTEGER NOT NULL DEFAULT 0 CHECK(welcome_status IN (0,1,2)),PRIMARY KEY(dedupe_key,group_openid,event_kind,member_openid));
+         CREATE INDEX IF NOT EXISTS member_event_receipts_expiry ON member_event_receipts(expires_at);
+         CREATE INDEX IF NOT EXISTS member_event_receipts_group_claimed ON member_event_receipts(group_openid,event_kind,claimed_at);
          CREATE TABLE IF NOT EXISTS official_group_messages(group_openid TEXT NOT NULL,message_id TEXT NOT NULL,member_openid TEXT NOT NULL,member_role TEXT NOT NULL CHECK(member_role IN ('member','admin','owner','unknown','bot')),created_at INTEGER NOT NULL,PRIMARY KEY(group_openid,message_id));
          CREATE INDEX IF NOT EXISTS official_group_messages_created ON official_group_messages(created_at);
          CREATE INDEX IF NOT EXISTS official_group_messages_member_role_lookup ON official_group_messages(group_openid,member_openid,created_at DESC,message_id DESC);
@@ -4015,6 +4160,21 @@ fn migrate_schema(db: &mut Connection) -> Result<()> {
          SELECT group_openid,MIN(created_at),MAX(created_at) FROM official_group_messages WHERE 1 GROUP BY group_openid
          ON CONFLICT(group_openid) DO UPDATE SET first_seen_at=MIN(group_registry.first_seen_at,excluded.first_seen_at),last_seen_at=MAX(group_registry.last_seen_at,excluded.last_seen_at);",
     )?;
+    if !has_column(&tx, "group_settings", "welcome_enabled")? {
+        tx.execute_batch(
+            "ALTER TABLE group_settings ADD COLUMN welcome_enabled INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
+    if !has_column(&tx, "group_settings", "welcome_template")? {
+        tx.execute_batch(
+            "ALTER TABLE group_settings ADD COLUMN welcome_template TEXT NOT NULL DEFAULT ''",
+        )?;
+    }
+    if !has_column(&tx, "member_event_receipts", "welcome_status")? {
+        tx.execute_batch(
+            "ALTER TABLE member_event_receipts ADD COLUMN welcome_status INTEGER NOT NULL DEFAULT 0 CHECK(welcome_status IN (0,1,2))",
+        )?;
+    }
     if !has_column(&tx, "moderation_audit", "mute_minutes")? {
         tx.execute_batch(
             "ALTER TABLE moderation_audit ADD COLUMN mute_minutes INTEGER CHECK(mute_minutes IS NULL OR mute_minutes BETWEEN 1 AND 43200)",
@@ -4098,9 +4258,10 @@ fn validate_current_schema(db: &Connection) -> Result<()> {
         "SELECT id,group_openid,questioner_openid,question,answer,question_message_id,answer_message_ids_json,answerer_openids_json,status,version,created_at,expires_at,reviewed_at,reviewer_openid,reviewer_message_id,rejection_reason FROM learning_candidates LIMIT 0",
         "SELECT candidate_id,group_openid,member_openid,source_role FROM learning_candidate_members LIMIT 0",
         "SELECT knowledge_id,group_openid,member_openid,source_role,source_candidate_id,created_at FROM knowledge_source_members LIMIT 0",
-        "SELECT group_openid,learning_enabled,moderation_enabled,last_full_message_at,recv_mode,capability_json,updated_at FROM group_settings LIMIT 0",
+        "SELECT group_openid,learning_enabled,moderation_enabled,last_full_message_at,recv_mode,capability_json,welcome_enabled,welcome_template,updated_at FROM group_settings LIMIT 0",
         "SELECT group_openid,first_seen_at,last_seen_at FROM group_registry LIMIT 0",
         "SELECT event_key,group_openid,message_id,event_kind,expires_at FROM group_event_receipts LIMIT 0",
+        "SELECT dedupe_key,group_openid,event_kind,member_openid,claimed_at,expires_at,welcome_status FROM member_event_receipts LIMIT 0",
         "SELECT group_openid,message_id,member_openid,member_role,created_at FROM official_group_messages LIMIT 0",
         "SELECT scope,target,message_id,reserved_count,expires_at FROM official_reply_sequences LIMIT 0",
         "SELECT id,nonce_hash,group_openid,operator_openid,action,parameters_json,expires_at,consumed_at FROM pending_confirmations LIMIT 0",
@@ -4540,6 +4701,7 @@ mod tests {
                 &serde_json::json!({
                     "status":"available", "member_openid":"bot", "member_role":"admin",
                     "recv_msg_setting":"all",
+                    "admin_permissions":[{"permission":"remove_member","group_authorized":true}],
                 }),
             )
             .unwrap();
@@ -4589,6 +4751,7 @@ mod tests {
         assert_eq!(capabilities["member_openid"], "bot");
         assert!(capabilities.get("member_role").is_none());
         assert!(capabilities.get("recv_msg_setting").is_none());
+        assert!(capabilities.get("admin_permissions").is_none());
         assert!(stored.learning_enabled);
         assert!(!stored.moderation_enabled);
         assert_eq!(stored.last_full_message_at, Some(at));
@@ -4641,6 +4804,226 @@ mod tests {
             ["group-c"]
         );
         assert_eq!(cursor, None);
+    }
+
+    #[test]
+    fn welcome_settings_roundtrip_and_defaults() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        assert_eq!(
+            store.group_welcome("missing").unwrap(),
+            (false, String::new())
+        );
+        store.set_group_welcome("g", true, "欢迎 {member}").unwrap();
+        assert_eq!(
+            store.group_welcome("g").unwrap(),
+            (true, "欢迎 {member}".into())
+        );
+        let settings = store.group_settings("g").unwrap().unwrap();
+        assert!(settings.welcome_enabled);
+        assert_eq!(settings.welcome_template, "欢迎 {member}");
+    }
+
+    #[test]
+    fn welcome_migration_preserves_existing_settings_and_capabilities() {
+        let old = tempfile::NamedTempFile::new().unwrap();
+        let mut db = Connection::open(old.path()).unwrap();
+        db.execute_batch("CREATE TABLE group_settings(group_openid TEXT PRIMARY KEY,learning_enabled INTEGER NOT NULL DEFAULT 0,moderation_enabled INTEGER NOT NULL DEFAULT 0,last_full_message_at INTEGER,recv_mode TEXT,capability_json TEXT NOT NULL DEFAULT '{}',updated_at INTEGER NOT NULL); CREATE TABLE member_event_receipts(dedupe_key TEXT NOT NULL,group_openid TEXT NOT NULL,event_kind TEXT NOT NULL,member_openid TEXT NOT NULL,claimed_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,PRIMARY KEY(dedupe_key,group_openid,event_kind,member_openid)); INSERT INTO group_settings(group_openid,learning_enabled,moderation_enabled,capability_json,updated_at) VALUES('g',1,1,'{\"join_requests\":\"available\"}',7); INSERT INTO member_event_receipts VALUES('old','g','GROUP_MEMBER_REMOVE','m',10,100); PRAGMA user_version=9;").unwrap();
+        migrate_schema(&mut db).unwrap();
+        let row: (i64, i64, String, i64, String) = db.query_row("SELECT learning_enabled,moderation_enabled,capability_json,welcome_enabled,welcome_template FROM group_settings WHERE group_openid='g'", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).unwrap();
+        assert_eq!(
+            row,
+            (
+                1,
+                1,
+                "{\"join_requests\":\"available\"}".into(),
+                0,
+                String::new()
+            )
+        );
+        let receipt: (String, i64) = db.query_row("SELECT dedupe_key,welcome_status FROM member_event_receipts WHERE dedupe_key='old'", [], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        assert_eq!(receipt, ("old".into(), 0));
+    }
+
+    #[test]
+    fn member_event_receipts_dedupe_expire_and_enforce_capacity() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        assert!(
+            store
+                .claim_member_event_receipt("key", "g", "GROUP_MEMBER_REMOVE", "m", false, 100, 200)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .claim_member_event_receipt("key", "g", "GROUP_MEMBER_REMOVE", "m", false, 101, 200)
+                .unwrap()
+        );
+        assert!(
+            store
+                .claim_member_event_receipt("key", "g", "GROUP_MEMBER_REMOVE", "m", false, 200, 300)
+                .unwrap()
+        );
+        let db = store.db();
+        db.execute("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<100000) INSERT INTO member_event_receipts(dedupe_key,group_openid,event_kind,member_openid,claimed_at,expires_at) SELECT 'fill-'||x,'capacity','OTHER','member',500,1000 FROM n", []).unwrap();
+        drop(db);
+        assert!(
+            !store
+                .claim_member_event_receipt("over-capacity", "g", "OTHER", "m", false, 600, 1000)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn member_add_claims_enforce_per_group_windows() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        for i in 0..20 {
+            assert!(
+                store
+                    .claim_member_event_receipt(
+                        &format!("minute-{i}"),
+                        "g",
+                        "GROUP_MEMBER_ADD",
+                        &format!("m-{i}"),
+                        true,
+                        1000,
+                        100_000
+                    )
+                    .unwrap()
+            );
+        }
+        assert!(
+            !store
+                .claim_member_event_receipt(
+                    "minute-limit",
+                    "g",
+                    "GROUP_MEMBER_ADD",
+                    "last",
+                    true,
+                    1000,
+                    100_000
+                )
+                .unwrap()
+        );
+        assert!(
+            !store
+                .claim_member_event_receipt(
+                    "minute-limit",
+                    "g",
+                    "GROUP_MEMBER_ADD",
+                    "last",
+                    true,
+                    1061,
+                    100_000
+                )
+                .unwrap()
+        );
+        assert!(
+            store
+                .claim_member_event_receipt(
+                    "other-group",
+                    "h",
+                    "GROUP_MEMBER_ADD",
+                    "m",
+                    true,
+                    1000,
+                    100_000
+                )
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn member_add_receipts_without_welcome_attempt_do_not_consume_limits() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        for i in 0..25 {
+            assert!(
+                store
+                    .claim_member_event_receipt(
+                        &format!("observed-{i}"),
+                        "g",
+                        "GROUP_MEMBER_ADD",
+                        &format!("m-{i}"),
+                        false,
+                        1000,
+                        100_000
+                    )
+                    .unwrap()
+            );
+        }
+        assert!(
+            store
+                .claim_member_event_receipt(
+                    "welcome",
+                    "g",
+                    "GROUP_MEMBER_ADD",
+                    "new-member",
+                    true,
+                    1000,
+                    100_000
+                )
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn welcome_send_claim_counts_only_sends_and_persists_rate_limited_drops() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        for i in 0..25 {
+            assert!(
+                store
+                    .claim_member_event_receipt(
+                        &format!("observed-{i}"),
+                        "g",
+                        "GROUP_MEMBER_ADD",
+                        &format!("m-{i}"),
+                        false,
+                        1000,
+                        100_000
+                    )
+                    .unwrap()
+            );
+        }
+        for i in 0..20 {
+            assert!(
+                store
+                    .claim_member_welcome_send(
+                        &format!("observed-{i}"),
+                        "g",
+                        &format!("m-{i}"),
+                        1000
+                    )
+                    .unwrap()
+            );
+        }
+        assert!(
+            !store
+                .claim_member_welcome_send("observed-20", "g", "m-20", 1000)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .claim_member_welcome_send("observed-20", "g", "m-20", 1061)
+                .unwrap()
+        );
+        assert!(
+            store
+                .claim_member_welcome_send("observed-21", "g", "m-21", 1061)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn member_event_receipt_rejects_already_expired_claims() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        assert!(
+            store
+                .claim_member_event_receipt("expired", "g", "GROUP_MEMBER_ADD", "m", true, 100, 100)
+                .is_err()
+        );
+        assert!(
+            store
+                .claim_member_event_receipt("expired", "g", "GROUP_MEMBER_ADD", "m", true, 100, 101)
+                .unwrap()
+        );
     }
 
     #[test]

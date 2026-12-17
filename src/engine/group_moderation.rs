@@ -1,14 +1,19 @@
 use super::Engine;
 use crate::{
     adapters::official_api::{
-        self, GroupCapabilityStatus, JoinRequestDecision, JoinRequestOperation, JoinRequestPage,
+        self, GroupBotState, GroupCapabilityStatus, GroupMember, GroupMemberPage,
+        GroupRestrictChatSetting, JoinRequestDecision, JoinRequestOperation, JoinRequestPage,
         MemberMuteChange, MuteOperation, OfficialApiError, OfficialApiErrorKind, OfficialGroupApi,
     },
     moderation::{self, DfybotCommand, ModerationAction},
     store::ModerationAudit,
-    types::{GroupRole, OfficialGroupEvent, now},
+    types::{
+        Channel, GroupRole, OfficialGroupEvent, OfficialMemberEvent, OfficialMemberEventKind,
+        Scene, now, session_key,
+    },
 };
 use anyhow::{Context, Result};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 
 const CONFIRMATION_TTL_SECS: i64 = 120;
@@ -19,6 +24,11 @@ const GROUP_CAPABILITY_TTL_SECS: i64 = 5 * 60;
 const WHITELIST_CAPABILITY_TTL_SECS: i64 = 60 * 60;
 const GROUP_JOIN_PAGE_SIZE: usize = 20;
 const MAX_JOIN_REQUEST_REPLY_CHARS: usize = 5 * 340;
+const MAX_GROUP_QUERY_REPLY_CHARS: usize = 5 * 760;
+const MEMBER_PAGE_TOKEN_PREFIX: &str = "mp:";
+const MEMBER_PAGE_SEGMENT_ROWS: usize = 5;
+const MAX_OFFICIAL_MEMBER_CURSOR_CHARS: usize = 512;
+const MEMBER_EVENT_RECEIPT_TTL_SECS: i64 = 30 * 86400;
 const CONFIRMATION_UNAVAILABLE: &str = "确认码无效、已过期或不属于当前操作者。";
 const CONFIRMATION_CORRUPTED: &str = "确认记录无效，已拒绝执行。";
 
@@ -51,6 +61,201 @@ fn valid_token(text: &str, max_chars: usize) -> bool {
     !text.is_empty()
         && text.chars().count() <= max_chars
         && !text.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+}
+
+fn valid_display_text(text: &str, max_chars: usize) -> bool {
+    !text.trim().is_empty()
+        && text.chars().count() <= max_chars
+        && !text.chars().any(char::is_control)
+}
+
+fn clean_display(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .filter(|ch| !ch.is_control())
+        .take(max_chars)
+        .collect()
+}
+
+fn bot_state_allows_proactive(state: &GroupBotState) -> bool {
+    state.is_admin_or_owner() && state.allow_proactive_msg
+}
+
+fn render_welcome_template(template: &str, member_openid: &str, group_name: &str) -> String {
+    template
+        .replace("{member_openid}", member_openid)
+        .replace("{group_name}", group_name)
+}
+
+fn render_member(member: &GroupMember) -> Option<String> {
+    if !valid_token(&member.member_openid, moderation::MAX_IDENTIFIER_CHARS) {
+        return None;
+    }
+    let mut text = format!("成员 OpenID：{}", member.member_openid);
+    if let Some(name) = member
+        .username
+        .as_deref()
+        .filter(|name| valid_display_text(name, 120))
+    {
+        text.push_str(&format!("\n昵称：{}", clean_display(name, 120)));
+    }
+    if let Some(role) = member.role.as_deref().filter(|role| valid_token(role, 32)) {
+        text.push_str(&format!("\n角色：{role}"));
+    }
+    if let Some(joined_at) = member
+        .joined_at
+        .as_deref()
+        .filter(|value| valid_token(value, 64))
+    {
+        text.push_str(&format!("\n加入时间：{joined_at}"));
+    }
+    if let Some(muted_until) = member
+        .mute_expire_time
+        .as_deref()
+        .filter(|value| valid_token(value, 64))
+    {
+        text.push_str(&format!("\n禁言至：{muted_until}"));
+    }
+    Some(text)
+}
+
+fn encode_member_page_cursor(offset: usize, cursor: Option<&str>) -> Result<String> {
+    let payload = serde_json::to_vec(&(offset, cursor))?;
+    Ok(format!(
+        "{MEMBER_PAGE_TOKEN_PREFIX}{}",
+        URL_SAFE_NO_PAD.encode(payload)
+    ))
+}
+
+fn decode_member_page_cursor(cursor: Option<&str>) -> Result<(Option<String>, usize)> {
+    let Some(cursor) = cursor else {
+        return Ok((None, 0));
+    };
+    if cursor.chars().count() > moderation::MAX_MEMBER_PAGE_CURSOR_CHARS {
+        anyhow::bail!("member page cursor exceeds its bound");
+    }
+    if let Some(encoded) = cursor.strip_prefix(MEMBER_PAGE_TOKEN_PREFIX) {
+        let payload = URL_SAFE_NO_PAD.decode(encoded)?;
+        let (offset, api_cursor): (usize, Option<String>) = serde_json::from_slice(&payload)?;
+        if offset > 30
+            || api_cursor.as_deref().is_some_and(|value| {
+                value.len() > MAX_OFFICIAL_MEMBER_CURSOR_CHARS
+                    || !valid_token(value, MAX_OFFICIAL_MEMBER_CURSOR_CHARS)
+            })
+        {
+            anyhow::bail!("member page cursor payload is invalid");
+        }
+        return Ok((api_cursor, offset));
+    }
+    if cursor.len() > MAX_OFFICIAL_MEMBER_CURSOR_CHARS
+        || !valid_token(cursor, MAX_OFFICIAL_MEMBER_CURSOR_CHARS)
+    {
+        anyhow::bail!("official member cursor is invalid");
+    }
+    Ok((Some(cursor.to_owned()), 0))
+}
+
+fn render_member_page(
+    page: &GroupMemberPage,
+    offset: usize,
+    api_cursor: Option<&str>,
+) -> Result<(String, Option<String>)> {
+    if !page.next_cursor.is_empty()
+        && (page.next_cursor.len() > MAX_OFFICIAL_MEMBER_CURSOR_CHARS
+            || !valid_token(&page.next_cursor, MAX_OFFICIAL_MEMBER_CURSOR_CHARS))
+    {
+        anyhow::bail!("QQ returned an invalid member cursor");
+    }
+    if offset > page.list.len() || (offset == page.list.len() && !page.list.is_empty()) {
+        anyhow::bail!("member page cursor offset is outside the response page");
+    }
+    let end = offset
+        .saturating_add(MEMBER_PAGE_SEGMENT_ROWS)
+        .min(page.list.len());
+    let mut text = if page.list.is_empty() {
+        "当前查询页没有成员。".to_owned()
+    } else {
+        format!(
+            "群成员（本页显示 {}–{} / {}）：",
+            offset + 1,
+            end,
+            page.list.len()
+        )
+    };
+    for member in &page.list[offset..end] {
+        let Some(row) = render_member(member) else {
+            anyhow::bail!("QQ returned an invalid member identifier");
+        };
+        text.push_str("\n\n");
+        text.push_str(&row);
+    }
+    let next_cursor = if end < page.list.len() {
+        Some(encode_member_page_cursor(end, api_cursor)?)
+    } else if !page.next_cursor.is_empty() {
+        Some(encode_member_page_cursor(0, Some(&page.next_cursor))?)
+    } else {
+        None
+    };
+    if let Some(cursor) = &next_cursor {
+        text.push_str("\n\n继续查询：/dfybot 成员列表 ");
+        text.push_str(cursor);
+    }
+    Ok((text, next_cursor))
+}
+
+fn render_mute_status(status: &GroupRestrictChatSetting) -> String {
+    let mut text = format!(
+        "全群禁言模式：{}\n单独禁言成员：{}",
+        clean_display(&status.global_rule.mode, 64),
+        status.members.len()
+    );
+    for rule in status.global_rule.schedule_rules.iter().take(3) {
+        text.push_str(&format!(
+            "\n定时规则：{} 至 {}（{}）",
+            clean_display(&rule.start_at, 64),
+            clean_display(&rule.end_at, 64),
+            if rule.enabled { "启用" } else { "停用" }
+        ));
+    }
+    if status.global_rule.schedule_rules.len() > 3 {
+        text.push_str("\n定时规则仅显示前 3 条。");
+    }
+    for rule in status.global_rule.recurring_rules.iter().take(3) {
+        let weekdays = rule
+            .weekdays
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join("、");
+        text.push_str(&format!(
+            "\n周期规则：星期 {} {}–{}（{}）",
+            weekdays,
+            clean_display(&rule.start_time, 8),
+            clean_display(&rule.end_time, 8),
+            if rule.enabled { "启用" } else { "停用" }
+        ));
+    }
+    if status.global_rule.recurring_rules.len() > 3 {
+        text.push_str("\n周期规则仅显示前 3 条。");
+    }
+    for restriction in status.members.iter().take(MEMBER_PAGE_SEGMENT_ROWS) {
+        if !valid_token(&restriction.member_openid, moderation::MAX_IDENTIFIER_CHARS) {
+            continue;
+        }
+        text.push_str("\n");
+        text.push_str(&restriction.member_openid);
+        if let Some(until) = restriction
+            .mute_expire_at
+            .as_deref()
+            .filter(|value| valid_token(value, 64))
+        {
+            text.push_str("：");
+            text.push_str(until);
+        }
+    }
+    if status.members.len() > MEMBER_PAGE_SEGMENT_ROWS {
+        text.push_str("\n仅显示前 5 名；可用 /dfybot 成员 <openid> 查询其他成员。");
+    }
+    text
 }
 
 fn render_join_request_page(page: &JoinRequestPage) -> Option<String> {
@@ -189,13 +394,6 @@ pub(super) fn cached_bot_state(state: &Value, now_at: i64) -> bool {
         _ => return false,
     };
     in_capability_cache(&state["checked_at"], now_at, ttl)
-}
-
-fn cached_bot_openid(state: &Value, now_at: i64) -> Option<String> {
-    if state["status"].as_str() != Some("available") || !cached_bot_state(state, now_at) {
-        return None;
-    }
-    bounded_value(&state["member_openid"], moderation::MAX_IDENTIFIER_CHARS).map(str::to_owned)
 }
 
 impl Engine {
@@ -354,6 +552,14 @@ impl Engine {
             DfybotCommand::SetModeration { enabled } => {
                 self.set_group_moderation(event, enabled).await
             }
+            DfybotCommand::SetWelcome { enabled } => self.set_group_welcome(event, enabled).await,
+            DfybotCommand::SetWelcomeTemplate { template } => {
+                self.set_welcome_template(event, &template).await
+            }
+            DfybotCommand::GroupInfo => self.group_info(event).await,
+            DfybotCommand::Members { cursor } => self.members(event, cursor.as_deref()).await,
+            DfybotCommand::Member { member_openid } => self.member(event, &member_openid).await,
+            DfybotCommand::MuteStatus => self.mute_status(event).await,
             DfybotCommand::SetLearning { .. }
             | DfybotCommand::KnowledgePending
             | DfybotCommand::KnowledgePreview { .. }
@@ -419,6 +625,7 @@ impl Engine {
     async fn help(&self, event: &OfficialGroupEvent) -> Result<()> {
         self.reply_group(event, concat!(
             "命令（均以 /dfybot 开头）：学习 开启|关闭；知识待审；知识预览 <id>；知识确认|知识拒绝 <id> <code>。\n",
+            "欢迎 开启|关闭；欢迎 文案 <内容>；群信息；成员列表 [cursor]；成员 <openid>；禁言状态。\n",
             "群管 开启|关闭；撤回 <消息id>；禁言 <成员openid> <分钟>；解禁 <成员openid>；移除 <成员openid>；",
             "入群申请 [cursor]；入群通过|入群拒绝 <成员openid> <申请id> [cursor]（后续页填查询该页时的游标）。\n",
             "高风险操作先提出，再用 /dfybot 确认 <code> 执行或 /dfybot 取消 <code> 取消。"
@@ -454,17 +661,6 @@ impl Engine {
             .into(),
         )
         .await
-    }
-
-    async fn official_admin_api(&self, group: &str) -> Result<(OfficialGroupApi, Option<String>)> {
-        let api = self.official_api().await?;
-        // bot_state is a whitelist-only capability. The current command's
-        // member_role authorizes the human operator, while each concrete
-        // moderation API independently enforces the Bot's platform role and
-        // switches. Use a fresh cached Bot ID for extra self-target checks
-        // when available, but do not block other endpoints on bot_state.
-        let bot = cached_bot_openid(&self.qq_group_capability(group)?, now());
-        Ok((api, bot))
     }
 
     fn qq_group_capability(&self, group: &str) -> Result<Value> {
@@ -528,7 +724,7 @@ impl Engine {
                     "status":"available", "checked_at":now(),
                     "member_openid":bot.member_openid, "member_role":bot.member_role,
                     "recv_msg_setting":bot.recv_msg_setting, "allow_proactive_msg":bot.allow_proactive_msg,
-                    "joined_at":bot.joined_at,
+                    "joined_at":bot.joined_at, "admin_permissions":bot.admin_permissions,
                 })
             }
             Err(error) if is_whitelist_error(&error) => {
@@ -538,6 +734,430 @@ impl Engine {
         };
         self.store.update_group_qq_capability(group, &snapshot)?;
         Ok(snapshot)
+    }
+
+    async fn ensure_bot_state(&self, group: &str) -> Result<(OfficialGroupApi, GroupBotState)> {
+        let api = self.official_api().await?;
+        let cached = self.qq_group_capability(group)?;
+        let state = if cached["status"].as_str() == Some("available")
+            && cached_bot_state(&cached, now())
+            && serde_json::from_value::<GroupBotState>(cached.clone()).is_ok()
+        {
+            cached
+        } else {
+            self.refresh_qq_group_capability(group, &api).await?
+        };
+        if state["status"].as_str() != Some("available") {
+            anyhow::bail!(ModerationDenied("无法确认机器人当前群权限，已拒绝操作。"));
+        }
+        let bot_state: GroupBotState = serde_json::from_value(state)
+            .context("cached QQ bot permission state is incomplete")?;
+        Ok((api, bot_state))
+    }
+
+    async fn require_bot_role(&self, group: &str) -> Result<(OfficialGroupApi, GroupBotState)> {
+        let (api, state) = self.ensure_bot_state(group).await?;
+        if !state.is_admin_or_owner() {
+            anyhow::bail!(ModerationDenied(
+                "机器人当前不是群管理员或群主，已拒绝操作。"
+            ));
+        }
+        Ok((api, state))
+    }
+
+    async fn require_bot_permission(
+        &self,
+        group: &str,
+        permission: &str,
+    ) -> Result<(OfficialGroupApi, GroupBotState)> {
+        let (api, state) = self.require_bot_role(group).await?;
+        if !state.allows(permission) {
+            anyhow::bail!(ModerationDenied("机器人缺少 QQ 群管理授权，已拒绝操作。"));
+        }
+        Ok((api, state))
+    }
+
+    fn claim_member_event(
+        &self,
+        event: &OfficialMemberEvent,
+        welcome_attempt: bool,
+    ) -> Result<bool> {
+        self.store.claim_member_event_receipt(
+            &event.dedupe_key(),
+            &event.group_openid,
+            event.event_kind.as_str(),
+            &event.member_openid,
+            welcome_attempt,
+            now(),
+            now().saturating_add(MEMBER_EVENT_RECEIPT_TTL_SECS),
+        )
+    }
+
+    pub(super) async fn handle_official_member_event(
+        &self,
+        event: &OfficialMemberEvent,
+    ) -> Result<()> {
+        let scope = session_key(&Channel::Official, &Scene::Group, &event.group_openid);
+        if !self.session_allowed(&scope) {
+            return Ok(());
+        }
+        if event.event_kind != OfficialMemberEventKind::GroupMemberAdd {
+            let _ = self.claim_member_event(event, false)?;
+            return Ok(());
+        }
+
+        let (enabled, template) = self.store.group_welcome(&event.group_openid)?;
+        if !enabled || self.settings.lock().await.dry_run {
+            let _ = self.claim_member_event(event, false)?;
+            return Ok(());
+        }
+        if moderation::validate_welcome_template(&template).is_err() {
+            let _ = self.claim_member_event(event, false)?;
+            self.store.trace(
+                &scope,
+                "welcome_template_invalid",
+                "configured welcome template was rejected",
+            );
+            return Ok(());
+        }
+
+        let (api, bot_state) = match self.require_bot_role(&event.group_openid).await {
+            Ok(value) if bot_state_allows_proactive(&value.1) => value,
+            Ok(_) => {
+                let _ = self.claim_member_event(event, false)?;
+                self.store.trace(
+                    &scope,
+                    "welcome_denied_bot_capability",
+                    "QQ bot state does not allow proactive messages",
+                );
+                return Ok(());
+            }
+            Err(error) => {
+                let _ = self.claim_member_event(event, false)?;
+                self.store.trace(
+                    &scope,
+                    "welcome_capability_probe_failed",
+                    &error.to_string(),
+                );
+                return Ok(());
+            }
+        };
+        if !self.claim_member_event(event, false)? {
+            return Ok(());
+        }
+        // Claim the event before lookups so a duplicate delivery cannot repeat
+        // per-member API work when a join event is redelivered.
+        let group = match api.group_info(&event.group_openid).await {
+            Ok(group)
+                if group.group_openid == event.group_openid
+                    && valid_display_text(&group.group_name, 80) =>
+            {
+                group
+            }
+            Ok(_) => {
+                self.store.trace(
+                    &scope,
+                    "welcome_group_info_invalid",
+                    "QQ group name was empty or invalid",
+                );
+                return Ok(());
+            }
+            Err(error) => {
+                self.store
+                    .trace(&scope, "welcome_group_info_failed", &error.to_string());
+                return Ok(());
+            }
+        };
+        let member = match api.member(&event.group_openid, &event.member_openid).await {
+            Ok(member)
+                if !member.bot
+                    && member.member_openid == event.member_openid
+                    && valid_token(&member.member_openid, moderation::MAX_IDENTIFIER_CHARS) =>
+            {
+                member
+            }
+            Ok(_) => {
+                self.store.trace(
+                    &scope,
+                    "welcome_member_rejected",
+                    "QQ member lookup was a bot or mismatched member",
+                );
+                return Ok(());
+            }
+            Err(error) => {
+                self.store
+                    .trace(&scope, "welcome_member_lookup_failed", &error.to_string());
+                return Ok(());
+            }
+        };
+        let (still_enabled, current_template) = self.store.group_welcome(&event.group_openid)?;
+        if !still_enabled || self.settings.lock().await.dry_run {
+            return Ok(());
+        }
+        if moderation::validate_welcome_template(&current_template).is_err() {
+            self.store.trace(
+                &scope,
+                "welcome_template_invalid",
+                "configured welcome template was rejected before send",
+            );
+            return Ok(());
+        }
+        let content =
+            render_welcome_template(&current_template, &member.member_openid, &group.group_name);
+        if content.trim().is_empty() || content.chars().count() > 5000 {
+            self.store.trace(
+                &scope,
+                "welcome_render_invalid",
+                "updated welcome exceeded the active-message bound",
+            );
+            return Ok(());
+        }
+        if !self.store.claim_member_welcome_send(
+            &event.dedupe_key(),
+            &event.group_openid,
+            &event.member_openid,
+            now(),
+        )? {
+            return Ok(());
+        }
+        if let Err(error) = api.send_active_text(&event.group_openid, &content).await {
+            self.store
+                .trace(&scope, "welcome_send_failed", &error.to_string());
+        }
+        let _ = bot_state;
+        Ok(())
+    }
+
+    async fn set_group_welcome(&self, event: &OfficialGroupEvent, enabled: bool) -> Result<()> {
+        let (_, template) = self.store.group_welcome(&event.group_openid)?;
+        self.store
+            .set_group_welcome(&event.group_openid, enabled, &template)?;
+        self.audit_moderation(
+            event,
+            "set_welcome",
+            if enabled { "enabled" } else { "disabled" },
+            None,
+            "success",
+            None,
+            None,
+        )?;
+        self.reply_group(
+            event,
+            if enabled {
+                "新人欢迎已开启。"
+            } else {
+                "新人欢迎已关闭。"
+            }
+            .into(),
+        )
+        .await
+    }
+
+    async fn set_welcome_template(&self, event: &OfficialGroupEvent, template: &str) -> Result<()> {
+        if let Err(error) = moderation::validate_welcome_template(template) {
+            return self
+                .deny_moderation(
+                    event,
+                    "set_welcome",
+                    "",
+                    None,
+                    "invalid_template",
+                    &format!("欢迎文案无效：{error}"),
+                )
+                .await;
+        }
+        let (enabled, _) = self.store.group_welcome(&event.group_openid)?;
+        self.store
+            .set_group_welcome(&event.group_openid, enabled, template)?;
+        self.audit_moderation(
+            event,
+            "set_welcome",
+            "template",
+            None,
+            "success",
+            None,
+            None,
+        )?;
+        self.reply_group(event, "新人欢迎文案已保存。".into()).await
+    }
+
+    async fn group_info(&self, event: &OfficialGroupEvent) -> Result<()> {
+        let api = match self.official_api().await {
+            Ok(api) => api,
+            Err(error) => {
+                return self
+                    .reply_api_failure(event, "group_info", "", None, error, None)
+                    .await;
+            }
+        };
+        let info = match api.group_info(&event.group_openid).await {
+            Ok(info) if info.group_openid == event.group_openid => info,
+            Ok(_) => {
+                return self
+                    .deny_moderation(
+                        event,
+                        "group_info",
+                        "",
+                        None,
+                        "invalid_response",
+                        "QQ 返回的群信息与当前群不匹配。",
+                    )
+                    .await;
+            }
+            Err(error) => {
+                return self
+                    .reply_api_failure(event, "group_info", "", None, error, None)
+                    .await;
+            }
+        };
+        let text = format!(
+            "群名：{}\n群 OpenID：{}\n成员数：{}",
+            clean_display(&info.group_name, 120),
+            clean_display(&info.group_openid, 256),
+            info.group_member_num
+        );
+        self.audit_moderation(event, "group_info", "", None, "success", None, None)?;
+        self.reply_bounded_group(event, text).await
+    }
+
+    async fn members(&self, event: &OfficialGroupEvent, cursor: Option<&str>) -> Result<()> {
+        let (api_cursor, offset) = match decode_member_page_cursor(cursor) {
+            Ok(value) => value,
+            Err(error) => {
+                return self
+                    .deny_moderation(
+                        event,
+                        "members",
+                        "",
+                        None,
+                        "invalid_cursor",
+                        &format!("成员列表游标无效：{error}"),
+                    )
+                    .await;
+            }
+        };
+        let api = match self.official_api().await {
+            Ok(api) => api,
+            Err(error) => {
+                return self
+                    .reply_api_failure(event, "members", "", None, error, None)
+                    .await;
+            }
+        };
+        let page = match api
+            .members(&event.group_openid, api_cursor.as_deref())
+            .await
+        {
+            Ok(page) => page,
+            Err(error) => {
+                return self
+                    .reply_api_failure(event, "members", "", None, error, None)
+                    .await;
+            }
+        };
+        let (text, _) = match render_member_page(&page, offset, api_cursor.as_deref()) {
+            Ok(result) => result,
+            Err(error) => {
+                return self
+                    .reply_api_failure(event, "members", "", None, error, None)
+                    .await;
+            }
+        };
+        self.audit_moderation(event, "members", "", None, "success", None, None)?;
+        self.reply_bounded_group(event, text).await
+    }
+
+    async fn member(&self, event: &OfficialGroupEvent, member_openid: &str) -> Result<()> {
+        let api = match self.official_api().await {
+            Ok(api) => api,
+            Err(error) => {
+                return self
+                    .reply_api_failure(event, "member", member_openid, None, error, None)
+                    .await;
+            }
+        };
+        let member = match api.member(&event.group_openid, member_openid).await {
+            Ok(member) if member.member_openid == member_openid => member,
+            Ok(_) => {
+                return self
+                    .deny_moderation(
+                        event,
+                        "member",
+                        member_openid,
+                        None,
+                        "invalid_response",
+                        "QQ 返回的成员与查询目标不匹配。",
+                    )
+                    .await;
+            }
+            Err(error) => {
+                return self
+                    .reply_api_failure(event, "member", member_openid, None, error, None)
+                    .await;
+            }
+        };
+        let Some(text) = render_member(&member) else {
+            return self
+                .deny_moderation(
+                    event,
+                    "member",
+                    member_openid,
+                    None,
+                    "invalid_response",
+                    "QQ 返回的成员字段无效，已拒绝显示。",
+                )
+                .await;
+        };
+        self.audit_moderation(event, "member", member_openid, None, "success", None, None)?;
+        self.reply_bounded_group(event, text).await
+    }
+
+    async fn mute_status(&self, event: &OfficialGroupEvent) -> Result<()> {
+        let (api, _) = match self.require_bot_role(&event.group_openid).await {
+            Ok(value) => value,
+            Err(error) => {
+                return self
+                    .reply_api_failure(event, "mute_status", "", None, error, None)
+                    .await;
+            }
+        };
+        let status = match api.member_restrictions(&event.group_openid).await {
+            Ok(status)
+                if status
+                    .group_openid
+                    .as_deref()
+                    .is_none_or(|group| group == event.group_openid) =>
+            {
+                status
+            }
+            Ok(_) => {
+                return self
+                    .deny_moderation(
+                        event,
+                        "mute_status",
+                        "",
+                        None,
+                        "invalid_response",
+                        "QQ 返回的禁言状态与当前群不匹配。",
+                    )
+                    .await;
+            }
+            Err(error) => {
+                return self
+                    .reply_api_failure(event, "mute_status", "", None, error, None)
+                    .await;
+            }
+        };
+        let text = render_mute_status(&status);
+        self.audit_moderation(event, "mute_status", "", None, "success", None, None)?;
+        self.reply_bounded_group(event, text).await
+    }
+
+    async fn reply_bounded_group(&self, event: &OfficialGroupEvent, text: String) -> Result<()> {
+        if text.chars().count() > MAX_GROUP_QUERY_REPLY_CHARS {
+            anyhow::bail!("QQ group query reply exceeds its bounded output limit");
+        }
+        self.reply_group(event, text).await
     }
 
     async fn recall_message(&self, event: &OfficialGroupEvent, message_id: &str) -> Result<()> {
@@ -569,14 +1189,6 @@ impl Engine {
         if !moderation::validate_recall_age(now(), created_at) {
             return deny_expired().await;
         }
-        let api = match self.official_api().await {
-            Ok(api) => api,
-            Err(error) => {
-                return self
-                    .reply_api_failure(event, "recall", message_id, None, error, None)
-                    .await;
-            }
-        };
         if role != "bot" && role != "member" {
             return self
                 .deny_moderation(
@@ -589,6 +1201,28 @@ impl Engine {
                 )
                 .await;
         }
+        let api = if role == "bot" {
+            match self.official_api().await {
+                Ok(api) => api,
+                Err(error) => {
+                    return self
+                        .reply_api_failure(event, "recall", message_id, None, error, None)
+                        .await;
+                }
+            }
+        } else {
+            match self
+                .require_bot_permission(&event.group_openid, "recall_others_message")
+                .await
+            {
+                Ok((api, _)) => api,
+                Err(error) => {
+                    return self
+                        .reply_api_failure(event, "recall", message_id, None, error, None)
+                        .await;
+                }
+            }
+        };
         if !moderation::validate_recall_age(now(), created_at) {
             return deny_expired().await;
         }
@@ -782,10 +1416,19 @@ impl Engine {
             }
             _ => return Err(TargetValidationError::Rejected("不支持为该操作创建确认。")),
         };
-        let (api, bot_openid) = self
-            .official_admin_api(&event.group_openid)
-            .await
-            .map_err(TargetValidationError::Operational)?;
+        let capability = match action {
+            ModerationAction::Remove => {
+                self.require_bot_permission(&event.group_openid, "remove_member")
+                    .await
+            }
+            ModerationAction::Mute
+            | ModerationAction::ApproveJoin
+            | ModerationAction::RejectJoin => self.require_bot_role(&event.group_openid).await,
+            _ => unreachable!("only supported moderation actions reach this point"),
+        }
+        .map_err(TargetValidationError::Operational)?;
+        let (api, state) = capability;
+        let bot_openid = Some(state.member_openid.clone());
         if bot_openid.as_deref() == Some(target) {
             return Err(TargetValidationError::Rejected(
                 "不能对机器人自身执行该成员操作。",
@@ -1192,7 +1835,7 @@ impl Engine {
                 )
                 .await;
         }
-        let (api, bot_openid) = match self.official_admin_api(&event.group_openid).await {
+        let (api, state) = match self.require_bot_role(&event.group_openid).await {
             Ok(value) => value,
             Err(error) => {
                 return self
@@ -1200,7 +1843,7 @@ impl Engine {
                     .await;
             }
         };
-        if bot_openid.as_deref() == Some(member) {
+        if state.member_openid == member {
             return self
                 .deny_moderation(
                     event,
@@ -1399,6 +2042,97 @@ mod tests {
         },
     };
 
+    #[test]
+    fn member_page_cursor_steps_through_every_member_before_next_api_page() {
+        let page = GroupMemberPage {
+            list: (0..11)
+                .map(|index| GroupMember {
+                    member_openid: format!("member-{index}"),
+                    bot: false,
+                    union_openid: None,
+                    username: Some(format!("昵称 {index}")),
+                    joined_at: None,
+                    role: Some("member".into()),
+                    mute_expire_time: None,
+                })
+                .collect(),
+            next_cursor: "next-api-page".into(),
+        };
+
+        let (first, first_cursor) = render_member_page(&page, 0, None).unwrap();
+        assert!(first.contains("member-0"));
+        assert!(!first.contains("member-5"));
+        assert!(first.chars().count() <= MAX_GROUP_QUERY_REPLY_CHARS);
+        let (api_cursor, offset) = decode_member_page_cursor(first_cursor.as_deref()).unwrap();
+        assert_eq!(api_cursor, None);
+        assert_eq!(offset, MEMBER_PAGE_SEGMENT_ROWS);
+
+        let (second, second_cursor) =
+            render_member_page(&page, offset, api_cursor.as_deref()).unwrap();
+        assert!(second.contains("member-5"));
+        assert!(second.contains("member-9"));
+        assert!(!second.contains("member-10"));
+        let (api_cursor, offset) = decode_member_page_cursor(second_cursor.as_deref()).unwrap();
+        assert_eq!(api_cursor, None);
+        assert_eq!(offset, MEMBER_PAGE_SEGMENT_ROWS * 2);
+
+        let (third, third_cursor) =
+            render_member_page(&page, offset, api_cursor.as_deref()).unwrap();
+        assert!(third.contains("member-10"));
+        let (api_cursor, offset) = decode_member_page_cursor(third_cursor.as_deref()).unwrap();
+        assert_eq!(api_cursor.as_deref(), Some("next-api-page"));
+        assert_eq!(offset, 0);
+    }
+
+    #[test]
+    fn welcome_preflight_requires_known_admin_role_and_proactive_permission() {
+        let state = |member_role: &str, allow_proactive_msg: bool| GroupBotState {
+            member_openid: "bot".into(),
+            joined_at: "2026-12-17T00:00:00Z".into(),
+            allow_proactive_msg,
+            recv_msg_setting: "only_mention".into(),
+            member_role: member_role.into(),
+            admin_permissions: Vec::new(),
+        };
+        assert!(bot_state_allows_proactive(&state("admin", true)));
+        for rejected in [state("member", true), state("owner", false)] {
+            assert!(!bot_state_allows_proactive(&rejected));
+        }
+        assert!(
+            !GroupBotState {
+                member_role: "unknown".into(),
+                ..state("admin", true)
+            }
+            .is_admin_or_owner()
+        );
+        assert!(
+            serde_json::from_value::<GroupBotState>(json!({
+                "member_openid":"bot",
+                "joined_at":"2026-12-17T00:00:00Z",
+                "allow_proactive_msg":true,
+                "recv_msg_setting":"only_mention",
+                "member_role":"admin"
+            }))
+            .is_err()
+        );
+        assert!(
+            !serde_json::from_value::<GroupBotState>(json!({
+                "member_openid":"bot",
+                "joined_at":"2026-12-17T00:00:00Z",
+                "allow_proactive_msg":true,
+                "recv_msg_setting":"only_mention",
+                "member_role":"admin",
+                "admin_permissions":[{"permission":"remove_member","group_authorized":false}]
+            }))
+            .unwrap()
+            .allows("remove_member")
+        );
+        assert_eq!(
+            render_welcome_template("hi {member_openid} at {group_name}", "m", "g"),
+            "hi m at g"
+        );
+    }
+
     #[derive(Default)]
     struct OfflineQq(AtomicUsize);
 
@@ -1451,8 +2185,14 @@ mod tests {
                     capability_json: json!({
                         "status":"available", "checked_at":at,
                         "member_role":"admin", "member_openid":"test-bot",
+                        "joined_at":"2026-12-17T00:00:00Z",
+                        "recv_msg_setting":"only_mention",
+                        "allow_proactive_msg":false,
+                        "admin_permissions":[],
                     })
                     .to_string(),
+                    welcome_enabled: false,
+                    welcome_template: String::new(),
                     updated_at: at,
                 })
                 .unwrap();
@@ -1638,6 +2378,8 @@ mod tests {
                     last_full_message_at: Some(at - 601),
                     recv_mode: Some("observed_full_event".into()),
                     capability_json: capability.to_string(),
+                    welcome_enabled: false,
+                    welcome_template: String::new(),
                     updated_at: at,
                 })
                 .unwrap();
@@ -1764,6 +2506,22 @@ mod tests {
         let fixture = ModerationFixture::new().await;
         fixture.group("home", true);
         fixture.group("other", true);
+        let mut settings = fixture
+            .engine
+            .store()
+            .group_settings("home")
+            .unwrap()
+            .unwrap();
+        let mut capability: Value = serde_json::from_str(&settings.capability_json).unwrap();
+        capability["admin_permissions"] = json!([
+            {"permission":"remove_member","group_authorized":true}
+        ]);
+        settings.capability_json = capability.to_string();
+        fixture
+            .engine
+            .store()
+            .set_group_settings(&settings)
+            .unwrap();
         let nonce = moderation::new_confirmation_nonce();
         let nonce_hash = moderation::hash_confirmation_nonce(&nonce).unwrap();
         let parameters = json!({"member_openid":"target"});

@@ -3,7 +3,8 @@ use crate::{
     engine::{Engine, OfficialGatewayEvent},
     types::{
         Attachment, Channel, Event, GroupEventKind, GroupRole, OfficialConnectionState,
-        OfficialGroupEvent, OfficialGroupTiming, Scene,
+        OfficialGroupEvent, OfficialGroupTiming, OfficialMemberEvent, OfficialMemberEventKind,
+        Scene,
     },
 };
 use anyhow::{Result, bail};
@@ -27,6 +28,7 @@ use tokio_tungstenite::{
 };
 
 const GROUP_AND_C2C_EVENT: i64 = 1 << 25;
+const GROUP_MEMBER_EVENT: i64 = 1 << 24;
 const MAX_OFFICIAL_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
 const MAX_MESSAGE_TEXT_BYTES: usize = 24 * 1024;
 const MAX_IDENTIFIER_BYTES: usize = 512;
@@ -177,6 +179,9 @@ async fn dispatch_event(engine: &Engine, payload: &Value, received_at: Instant) 
             engine.enqueue_official_group_event(event, chat).await?;
         }
         Some(ParsedOfficialEvent::Message(event)) => engine.submit(event).await?,
+        Some(ParsedOfficialEvent::Member(event)) => {
+            engine.enqueue_official_member_event(event).await?
+        }
         None => return Ok(false),
     }
     Ok(true)
@@ -190,6 +195,7 @@ async fn enqueue_gateway_dispatch(
     let event = match parse_dispatch_event_at(payload, received_at) {
         Some(ParsedOfficialEvent::Group(event, chat)) => OfficialGatewayEvent::Group(event, chat),
         Some(ParsedOfficialEvent::Message(event)) => OfficialGatewayEvent::Message(event),
+        Some(ParsedOfficialEvent::Member(event)) => OfficialGatewayEvent::Member(event),
         None => return Ok(None),
     };
     engine.enqueue_official_gateway_event(event).await.map(Some)
@@ -198,6 +204,7 @@ async fn enqueue_gateway_dispatch(
 enum ParsedOfficialEvent {
     Group(OfficialGroupEvent, Option<Event>),
     Message(Event),
+    Member(OfficialMemberEvent),
 }
 
 fn parse_dispatch_event_at(payload: &Value, received_at: Instant) -> Option<ParsedOfficialEvent> {
@@ -208,8 +215,82 @@ fn parse_dispatch_event_at(payload: &Value, received_at: Instant) -> Option<Pars
                 ParsedOfficialEvent::Group(event, chat)
             })
         }
+        "GROUP_MEMBER_ADD" | "GROUP_MEMBER_REMOVE" | "GROUP_JOIN_REQUEST" => {
+            parse_member_event_at(payload).map(ParsedOfficialEvent::Member)
+        }
         _ => parse_event(payload).map(ParsedOfficialEvent::Message),
     }
+}
+
+pub fn parse_member_event(p: &Value) -> Option<OfficialMemberEvent> {
+    parse_member_event_at(p)
+}
+
+fn parse_member_event_at(p: &Value) -> Option<OfficialMemberEvent> {
+    let event_kind = match p["t"].as_str()? {
+        "GROUP_MEMBER_ADD" => OfficialMemberEventKind::GroupMemberAdd,
+        "GROUP_MEMBER_REMOVE" => OfficialMemberEventKind::GroupMemberRemove,
+        "GROUP_JOIN_REQUEST" => OfficialMemberEventKind::GroupJoinRequest,
+        _ => return None,
+    };
+    let d = &p["d"];
+    let group_openid = identifier(d["group_openid"].as_str()?)?.to_owned();
+    let member_value = d["member_openid"]
+        .as_str()
+        .or_else(|| d["user_openid"].as_str())?;
+    let member_openid = identifier(member_value)?.to_owned();
+    let operator_openid = d["op_member_openid"]
+        .as_str()
+        .and_then(identifier)
+        .map(str::to_owned);
+    let join_request_id = d["join_request_id"]
+        .as_str()
+        .or_else(|| d["request_id"].as_str())
+        .and_then(identifier)
+        .map(str::to_owned);
+    let join_request_id = if event_kind == OfficialMemberEventKind::GroupJoinRequest {
+        Some(join_request_id?)
+    } else {
+        join_request_id
+    };
+    let timestamp = match event_kind {
+        OfficialMemberEventKind::GroupJoinRequest => {
+            member_event_timestamp_field(d, "apply_at").or_else(|| member_event_timestamp(d))?
+        }
+        OfficialMemberEventKind::GroupMemberAdd | OfficialMemberEventKind::GroupMemberRemove => {
+            member_event_timestamp(d)?
+        }
+    };
+    Some(OfficialMemberEvent {
+        dispatch_sequence: p["s"].as_u64(),
+        event_kind,
+        group_openid,
+        member_openid,
+        operator_openid,
+        join_request_id,
+        timestamp,
+    })
+}
+
+fn member_event_timestamp(data: &Value) -> Option<i64> {
+    if let Some(value) = data["timestamp"]
+        .as_str()
+        .or_else(|| data["event_ts"].as_str())
+    {
+        return chrono::DateTime::parse_from_rfc3339(value)
+            .ok()
+            .map(|timestamp| timestamp.timestamp());
+    }
+    data["timestamp"]
+        .as_i64()
+        .or_else(|| data["event_ts"].as_i64())
+}
+
+fn member_event_timestamp_field(data: &Value, field: &str) -> Option<i64> {
+    let value = data[field].as_str()?;
+    chrono::DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|timestamp| timestamp.timestamp())
 }
 
 pub fn parse_event(p: &Value) -> Option<Event> {
@@ -736,7 +817,7 @@ async fn gateway_once(engine: &Engine, session: &mut GatewaySession) -> Result<(
                                     "op":2,
                                     "d":{
                                         "token":authorization,
-                                        "intents":(1i64<<9)|(1i64<<12)|GROUP_AND_C2C_EVENT|(1i64<<30),
+                                        "intents":(1i64<<9)|(1i64<<12)|GROUP_MEMBER_EVENT|GROUP_AND_C2C_EVENT|(1i64<<30),
                                         "shard":[0,1]
                                     }
                                 })
@@ -1041,6 +1122,57 @@ mod tests {
                 Some(ParsedOfficialEvent::Group(_, _))
             ));
         }
+    }
+
+    #[test]
+    fn join_request_member_event_uses_apply_timestamp_and_dedupes_as_a_member_event() {
+        let payload = serde_json::json!({
+            "s":17,
+            "t":"GROUP_JOIN_REQUEST",
+            "d":{
+                "group_openid":"g1",
+                "member_openid":"u1",
+                "join_request_id":"request-1",
+                "apply_at":"2026-12-17T10:20:30+08:00"
+            }
+        });
+        let Some(ParsedOfficialEvent::Member(event)) = parse_dispatch_event(&payload) else {
+            panic!("join request must be dispatched as an independent member event");
+        };
+        assert_eq!(event.timestamp, 1_797_474_030);
+        assert_eq!(event.dispatch_sequence, Some(17));
+        assert_eq!(event.dedupe_key(), "g1:GROUP_JOIN_REQUEST:u1:1797474030");
+
+        let fallback = serde_json::json!({
+            "t":"GROUP_JOIN_REQUEST",
+            "d":{
+                "group_openid":"g1",
+                "user_openid":"u2",
+                "join_request_id":"request-2",
+                "timestamp":"2026-12-17T10:20:31+08:00"
+            }
+        });
+        assert_eq!(parse_member_event(&fallback).unwrap().member_openid, "u2");
+    }
+
+    #[test]
+    fn add_and_remove_events_stay_out_of_the_ordinary_message_path() {
+        for (kind, member_field) in [
+            ("GROUP_MEMBER_ADD", "member_openid"),
+            ("GROUP_MEMBER_REMOVE", "user_openid"),
+        ] {
+            let mut data = serde_json::json!({
+                "group_openid":"g1",
+                "timestamp":"2026-12-17T10:20:30+08:00"
+            });
+            data[member_field] = serde_json::json!("u1");
+            let payload = serde_json::json!({"t":kind,"d":data});
+            assert!(matches!(
+                parse_dispatch_event(&payload),
+                Some(ParsedOfficialEvent::Member(_))
+            ));
+        }
+        assert_eq!(GROUP_MEMBER_EVENT, 1i64 << 24);
     }
 
     #[test]

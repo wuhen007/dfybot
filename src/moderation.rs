@@ -13,6 +13,8 @@ pub const COMMAND_PREFIX: &str = "/dfybot";
 pub const MAX_IDENTIFIER_CHARS: usize = 256;
 pub const MAX_JOIN_REQUEST_ID_CHARS: usize = 512;
 pub const MAX_CURSOR_CHARS: usize = 512;
+pub const MAX_MEMBER_PAGE_CURSOR_CHARS: usize = 720;
+pub const MAX_WELCOME_TEMPLATE_CHARS: usize = 200;
 pub const MAX_CONFIRMATION_NONCE_CHARS: usize = 128;
 pub const MIN_CONFIRMATION_NONCE_CHARS: usize = 64;
 pub const MAX_MUTE_MINUTES: u32 = 43_200;
@@ -43,6 +45,20 @@ pub enum DfybotCommand {
     SetModeration {
         enabled: bool,
     },
+    SetWelcome {
+        enabled: bool,
+    },
+    SetWelcomeTemplate {
+        template: String,
+    },
+    GroupInfo,
+    Members {
+        cursor: Option<String>,
+    },
+    Member {
+        member_openid: String,
+    },
+    MuteStatus,
     KnowledgePending,
     KnowledgePreview {
         candidate_id: i64,
@@ -96,6 +112,13 @@ impl DfybotCommand {
             Self::Help => ModerationAction::Help,
             Self::SetLearning { .. } => ModerationAction::SetLearning,
             Self::SetModeration { .. } => ModerationAction::SetModeration,
+            Self::SetWelcome { .. } | Self::SetWelcomeTemplate { .. } => {
+                ModerationAction::SetWelcome
+            }
+            Self::GroupInfo => ModerationAction::GroupInfo,
+            Self::Members { .. } => ModerationAction::Members,
+            Self::Member { .. } => ModerationAction::Member,
+            Self::MuteStatus => ModerationAction::MuteStatus,
             Self::KnowledgePending => ModerationAction::KnowledgePending,
             Self::KnowledgePreview { .. } => ModerationAction::KnowledgePreview,
             Self::KnowledgeConfirm { .. } => ModerationAction::KnowledgeConfirm,
@@ -170,6 +193,8 @@ impl DfybotCommand {
             Self::JoinRequests { .. } => Some(RateLimitKind::JoinRequestRead),
             Self::SetLearning { .. }
             | Self::SetModeration { .. }
+            | Self::SetWelcome { .. }
+            | Self::SetWelcomeTemplate { .. }
             | Self::KnowledgeConfirm { .. }
             | Self::KnowledgeReject { .. }
             | Self::Recall { .. }
@@ -189,6 +214,8 @@ impl DfybotCommand {
             self,
             Self::SetLearning { .. }
                 | Self::SetModeration { .. }
+                | Self::SetWelcome { .. }
+                | Self::SetWelcomeTemplate { .. }
                 | Self::KnowledgeConfirm { .. }
                 | Self::KnowledgeReject { .. }
                 | Self::Recall { .. }
@@ -210,6 +237,11 @@ pub enum ModerationAction {
     Help,
     SetLearning,
     SetModeration,
+    SetWelcome,
+    GroupInfo,
+    Members,
+    Member,
+    MuteStatus,
     KnowledgePending,
     KnowledgePreview,
     KnowledgeConfirm,
@@ -238,6 +270,11 @@ impl ModerationAction {
             Self::Help => "help",
             Self::SetLearning => "set_learning",
             Self::SetModeration => "set_moderation",
+            Self::SetWelcome => "set_welcome",
+            Self::GroupInfo => "group_info",
+            Self::Members => "members",
+            Self::Member => "member",
+            Self::MuteStatus => "mute_status",
             Self::KnowledgePending => "knowledge_pending",
             Self::KnowledgePreview => "knowledge_preview",
             Self::KnowledgeConfirm => "knowledge_confirm",
@@ -286,9 +323,17 @@ impl fmt::Display for CommandParseError {
 
 impl std::error::Error for CommandParseError {}
 
-/// Parse only the explicit command grammar.  Leading/trailing ASCII
-/// whitespace is ignored; all other extra tokens are rejected.
+/// Parse only the explicit command grammar. Welcome template text is preserved
+/// exactly after its command separator, including trailing spaces.
 pub fn parse_command(input: &str) -> Result<DfybotCommand, CommandParseError> {
+    let leading_trimmed = input.trim_start();
+    let template_prefix = "/dfybot 欢迎 文案 ";
+    if let Some(template) = leading_trimmed.strip_prefix(template_prefix) {
+        validate_welcome_template(template)?;
+        return Ok(DfybotCommand::SetWelcomeTemplate {
+            template: template.to_owned(),
+        });
+    }
     let input = input.trim();
     if input.is_empty() {
         return Err(CommandParseError::Empty);
@@ -306,6 +351,22 @@ pub fn parse_command(input: &str) -> Result<DfybotCommand, CommandParseError> {
         "群管" if words.len() == 3 => Ok(DfybotCommand::SetModeration {
             enabled: parse_switch(words[2])?,
         }),
+        "欢迎" if words.len() == 3 => Ok(DfybotCommand::SetWelcome {
+            enabled: parse_switch(words[2])?,
+        }),
+        "群信息" if words.len() == 2 => Ok(DfybotCommand::GroupInfo),
+        "成员列表" if words.len() == 2 || words.len() == 3 => Ok(DfybotCommand::Members {
+            cursor: words
+                .get(2)
+                .map(|cursor| {
+                    bounded_identifier_with_limit(cursor, "cursor", MAX_MEMBER_PAGE_CURSOR_CHARS)
+                })
+                .transpose()?,
+        }),
+        "成员" if words.len() == 3 => Ok(DfybotCommand::Member {
+            member_openid: bounded_identifier(words[2], "member openid")?,
+        }),
+        "禁言状态" if words.len() == 2 => Ok(DfybotCommand::MuteStatus),
         "知识待审" if words.len() == 2 => Ok(DfybotCommand::KnowledgePending),
         "知识预览" if words.len() == 3 => Ok(DfybotCommand::KnowledgePreview {
             candidate_id: parse_positive_id(words[2])?,
@@ -381,6 +442,11 @@ fn is_known_command(command: &str) -> bool {
         "help"
             | "学习"
             | "群管"
+            | "欢迎"
+            | "群信息"
+            | "成员列表"
+            | "成员"
+            | "禁言状态"
             | "知识待审"
             | "知识预览"
             | "知识确认"
@@ -395,6 +461,44 @@ fn is_known_command(command: &str) -> bool {
             | "确认"
             | "取消"
     )
+}
+
+pub fn validate_welcome_template(template: &str) -> Result<(), CommandParseError> {
+    let length = template.chars().count();
+    if length == 0 || template.trim().is_empty() {
+        return Err(CommandParseError::InvalidArgument("welcome template"));
+    }
+    if length > MAX_WELCOME_TEMPLATE_CHARS {
+        return Err(CommandParseError::ArgumentTooLong("welcome template"));
+    }
+    let mut rest = template;
+    let mut seen_member = false;
+    let mut seen_group = false;
+    while let Some(open) = rest.find(['{', '}']) {
+        if rest.as_bytes()[open] == b'}' {
+            return Err(CommandParseError::InvalidArgument(
+                "welcome template variable",
+            ));
+        }
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('}') else {
+            return Err(CommandParseError::InvalidArgument(
+                "welcome template variable",
+            ));
+        };
+        let variable = &after_open[..close];
+        match variable {
+            "member_openid" if !seen_member => seen_member = true,
+            "group_name" if !seen_group => seen_group = true,
+            _ => {
+                return Err(CommandParseError::InvalidArgument(
+                    "welcome template variable",
+                ));
+            }
+        }
+        rest = &after_open[close + 1..];
+    }
+    Ok(())
 }
 
 fn parse_switch(value: &str) -> Result<bool, CommandParseError> {
@@ -478,6 +582,7 @@ pub fn authorize_action(
         ModerationAction::Help => true,
         ModerationAction::SetLearning
         | ModerationAction::SetModeration
+        | ModerationAction::SetWelcome
         | ModerationAction::KnowledgePending
         | ModerationAction::KnowledgePreview
         | ModerationAction::KnowledgeConfirm
@@ -487,6 +592,10 @@ pub fn authorize_action(
         ModerationAction::Recall
         | ModerationAction::Mute
         | ModerationAction::Unmute
+        | ModerationAction::GroupInfo
+        | ModerationAction::Members
+        | ModerationAction::Member
+        | ModerationAction::MuteStatus
         | ModerationAction::JoinRequests
         | ModerationAction::ApproveJoin => {
             matches!(role, GroupRole::Owner | GroupRole::Admin)
@@ -851,6 +960,51 @@ mod tests {
     }
 
     #[test]
+    fn welcome_and_read_only_commands_preserve_and_bound_arguments() {
+        assert_eq!(
+            parse_command("/dfybot 欢迎 开启").unwrap(),
+            DfybotCommand::SetWelcome { enabled: true }
+        );
+        assert_eq!(
+            parse_command("/dfybot 欢迎 文案 欢迎 {member_openid} 来到 {group_name}  ").unwrap(),
+            DfybotCommand::SetWelcomeTemplate {
+                template: "欢迎 {member_openid} 来到 {group_name}  ".into(),
+            }
+        );
+        assert_eq!(
+            parse_command("/dfybot 群信息").unwrap(),
+            DfybotCommand::GroupInfo
+        );
+        assert_eq!(
+            parse_command("/dfybot 成员列表 page-2").unwrap(),
+            DfybotCommand::Members {
+                cursor: Some("page-2".into())
+            }
+        );
+        assert_eq!(
+            parse_command("/dfybot 成员 member-1").unwrap(),
+            DfybotCommand::Member {
+                member_openid: "member-1".into()
+            }
+        );
+        assert_eq!(
+            parse_command("/dfybot 禁言状态").unwrap(),
+            DfybotCommand::MuteStatus
+        );
+        for invalid in [
+            "/dfybot 欢迎 文案   ",
+            "/dfybot 欢迎 文案 {unknown}",
+            "/dfybot 欢迎 文案 {member_openid} {member_openid}",
+            "/dfybot 欢迎 文案 {group_name",
+            "/dfybot 欢迎 文案 }",
+        ] {
+            assert!(parse_command(invalid).is_err(), "accepted {invalid:?}");
+        }
+        assert!(validate_welcome_template(&"x".repeat(MAX_WELCOME_TEMPLATE_CHARS)).is_ok());
+        assert!(validate_welcome_template(&"x".repeat(MAX_WELCOME_TEMPLATE_CHARS + 1)).is_err());
+    }
+
+    #[test]
     fn authorization_matches_frozen_owner_admin_matrix() {
         let owner = GroupRole::Owner;
         let admin = GroupRole::Admin;
@@ -888,6 +1042,10 @@ mod tests {
         let owner_only = [
             DfybotCommand::SetLearning { enabled: true },
             DfybotCommand::SetModeration { enabled: true },
+            DfybotCommand::SetWelcome { enabled: true },
+            DfybotCommand::SetWelcomeTemplate {
+                template: "hello".into(),
+            },
             DfybotCommand::KnowledgePending,
             DfybotCommand::KnowledgePreview { candidate_id: 1 },
             DfybotCommand::KnowledgeConfirm {
@@ -910,6 +1068,12 @@ mod tests {
                 member_openid: "m".into(),
             },
             DfybotCommand::JoinRequests { cursor: None },
+            DfybotCommand::GroupInfo,
+            DfybotCommand::Members { cursor: None },
+            DfybotCommand::Member {
+                member_openid: "m".into(),
+            },
+            DfybotCommand::MuteStatus,
             DfybotCommand::ApproveJoin {
                 member_openid: "m".into(),
                 request_id: "r".into(),

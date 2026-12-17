@@ -112,6 +112,10 @@ pub fn api_error(error: &anyhow::Error) -> Option<&OfficialApiError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum OfficialApiRateLimitBucket {
     BotStateGet,
+    GroupInfoGet,
+    GroupMembersListGet,
+    GroupMemberGet,
+    GroupMessageActivePost,
     JoinRequestListGet,
     BatchRemoveMembersPost,
     RestrictChatSettingGet,
@@ -132,6 +136,22 @@ impl OfficialApiRateLimiter {
             (
                 OfficialApiRateLimitBucket::BotStateGet,
                 Duration::from_secs(2),
+            ),
+            (
+                OfficialApiRateLimitBucket::GroupInfoGet,
+                Duration::from_millis(34),
+            ),
+            (
+                OfficialApiRateLimitBucket::GroupMembersListGet,
+                Duration::from_secs(1),
+            ),
+            (
+                OfficialApiRateLimitBucket::GroupMemberGet,
+                Duration::from_secs(2),
+            ),
+            (
+                OfficialApiRateLimitBucket::GroupMessageActivePost,
+                Duration::from_secs(3),
             ),
             (
                 OfficialApiRateLimitBucket::JoinRequestListGet,
@@ -227,13 +247,20 @@ pub struct GroupCapability {
     pub bot_state: Option<GroupBotState>,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct GroupBotState {
     pub member_openid: String,
     pub joined_at: String,
     pub allow_proactive_msg: bool,
     pub recv_msg_setting: String,
     pub member_role: String,
+    pub admin_permissions: Vec<GroupAdminPermission>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct GroupAdminPermission {
+    pub permission: String,
+    pub group_authorized: bool,
 }
 
 impl GroupBotState {
@@ -244,6 +271,80 @@ impl GroupBotState {
     pub fn is_admin_or_owner(&self) -> bool {
         matches!(self.member_role.as_str(), "admin" | "owner")
     }
+
+    pub fn allows(&self, permission: &str) -> bool {
+        if permission.trim().is_empty() {
+            return false;
+        }
+        matches!(permission, "remove_member" | "recall_others_message")
+            && self
+                .admin_permissions
+                .iter()
+                .any(|entry| entry.permission == permission && entry.group_authorized)
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct GroupInfo {
+    pub group_openid: String,
+    pub group_name: String,
+    pub group_member_num: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct GroupMemberPage {
+    pub list: Vec<GroupMember>,
+    pub next_cursor: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct GroupMember {
+    pub member_openid: String,
+    pub bot: bool,
+    pub union_openid: Option<String>,
+    pub username: Option<String>,
+    pub joined_at: Option<String>,
+    pub role: Option<String>,
+    pub mute_expire_time: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct GroupRestrictChatSetting {
+    pub group_openid: Option<String>,
+    pub global_rule: GlobalMuteRule,
+    pub members: Vec<GroupMemberRestriction>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct GlobalMuteRule {
+    pub mode: String,
+    pub schedule_rules: Vec<GlobalMuteScheduleRule>,
+    pub recurring_rules: Vec<GlobalMuteRecurringRule>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct GlobalMuteScheduleRule {
+    pub task_id: String,
+    pub start_at: String,
+    pub end_at: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct GlobalMuteRecurringRule {
+    pub task_id: String,
+    pub weekdays: Vec<u8>,
+    pub start_time: String,
+    pub end_time: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct GroupMemberRestriction {
+    pub member_openid: String,
+    pub mute_expire_at: Option<String>,
+    pub username: Option<String>,
+    pub union_openid: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -469,6 +570,57 @@ impl OfficialGroupApi {
         self.group_capability(group).await
     }
 
+    pub async fn group_info(&self, group: &str) -> Result<GroupInfo> {
+        let value = self
+            .limited_request(
+                OfficialApiRateLimitBucket::GroupInfoGet,
+                Method::GET,
+                &format!("/v2/groups/{}/info", segment(group)),
+                None,
+            )
+            .await?;
+        parse_group_info(&value)
+    }
+
+    pub async fn members(&self, group: &str, cursor: Option<&str>) -> Result<GroupMemberPage> {
+        if cursor.is_some_and(|value| {
+            value.len() > 512
+                || value
+                    .chars()
+                    .any(|character| character.is_control() || character.is_whitespace())
+        }) {
+            bail!("group member cursor is malformed or too long");
+        }
+        let path = query_path(
+            &format!("/v2/groups/{}/members", segment(group)),
+            cursor.map(|value| ("cursor", value)),
+        );
+        let value = self
+            .limited_request(
+                OfficialApiRateLimitBucket::GroupMembersListGet,
+                Method::GET,
+                &path,
+                None,
+            )
+            .await?;
+        parse_group_member_page(&value)
+    }
+
+    pub async fn member(&self, group: &str, member: &str) -> Result<GroupMember> {
+        if member.trim().is_empty() {
+            bail!("group member is empty");
+        }
+        let value = self
+            .limited_request(
+                OfficialApiRateLimitBucket::GroupMemberGet,
+                Method::GET,
+                &format!("/v2/groups/{}/members/{}", segment(group), segment(member)),
+                None,
+            )
+            .await?;
+        parse_group_member(&value)
+    }
+
     pub async fn gateway_url(&self) -> Result<Url> {
         let url = Url::parse(&format!("{}{GATEWAY_DISCOVERY_PATH}", self.base_url))?;
         let value = self.send(Method::GET, url, None).await?;
@@ -499,12 +651,27 @@ impl OfficialGroupApi {
         .await
     }
 
-    pub async fn member_restrictions(&self, group: &str) -> Result<Value> {
+    pub async fn member_restrictions(&self, group: &str) -> Result<GroupRestrictChatSetting> {
+        let value = self
+            .limited_request(
+                OfficialApiRateLimitBucket::RestrictChatSettingGet,
+                Method::GET,
+                &format!("/v2/groups/{}/restrict_chat_setting", segment(group)),
+                None,
+            )
+            .await?;
+        parse_group_restrictions(&value)
+    }
+
+    pub async fn send_active_text(&self, group: &str, content: &str) -> Result<Value> {
+        if content.trim().is_empty() || content.chars().count() > 5000 {
+            bail!("active group message content must be 1..=5000 characters");
+        }
         self.limited_request(
-            OfficialApiRateLimitBucket::RestrictChatSettingGet,
-            Method::GET,
-            &format!("/v2/groups/{}/restrict_chat_setting", segment(group)),
-            None,
+            OfficialApiRateLimitBucket::GroupMessageActivePost,
+            Method::POST,
+            &format!("/v2/groups/{}/messages", segment(group)),
+            Some(&active_text_body(content)),
         )
         .await
     }
@@ -571,16 +738,20 @@ impl OfficialGroupApi {
         if !(1..=50).contains(&limit) {
             bail!("join request page limit must be 1..=50");
         }
-        let mut body = json!({"limit":limit});
-        if let Some(cursor) = cursor {
-            body["cursor"] = json!(cursor);
-        }
+        let limit_value = limit.to_string();
+        let path = query_path(
+            &format!("/v2/groups/{}/join_request_list", segment(group)),
+            cursor
+                .map(|value| ("cursor", value))
+                .into_iter()
+                .chain(std::iter::once(("limit", limit_value.as_str()))),
+        );
         let value = self
             .limited_request(
                 OfficialApiRateLimitBucket::JoinRequestListGet,
                 Method::GET,
-                &format!("/v2/groups/{}/join_request_list", segment(group)),
-                Some(&body),
+                &path,
+                None,
             )
             .await?;
         parse_join_request_page(&value)
@@ -659,6 +830,21 @@ impl OfficialGroupApi {
 }
 
 fn parse_group_bot_state(value: &Value) -> Result<GroupBotState> {
+    let permissions = value["admin_permissions"]
+        .as_array()
+        .filter(|items| items.len() <= 32)
+        .ok_or_else(|| anyhow::Error::new(OfficialApiError::invalid_response()))?;
+    let mut admin_permissions = Vec::with_capacity(permissions.len());
+    for item in permissions {
+        let permission = bounded_field(item, "permission", 64)?;
+        let group_authorized = item["group_authorized"]
+            .as_bool()
+            .ok_or_else(|| anyhow::Error::new(OfficialApiError::invalid_response()))?;
+        admin_permissions.push(GroupAdminPermission {
+            permission,
+            group_authorized,
+        });
+    }
     let state = GroupBotState {
         member_openid: bounded_field(value, "member_openid", 256)?,
         joined_at: bounded_field(value, "joined_at", 64)?,
@@ -667,6 +853,7 @@ fn parse_group_bot_state(value: &Value) -> Result<GroupBotState> {
             .ok_or_else(|| anyhow::Error::new(OfficialApiError::invalid_response()))?,
         recv_msg_setting: bounded_field(value, "recv_msg_setting", 32)?,
         member_role: bounded_field(value, "member_role", 32)?,
+        admin_permissions,
     };
     if !matches!(
         state.recv_msg_setting.as_str(),
@@ -676,6 +863,158 @@ fn parse_group_bot_state(value: &Value) -> Result<GroupBotState> {
         return Err(anyhow::Error::new(OfficialApiError::invalid_response()));
     }
     Ok(state)
+}
+
+fn parse_group_info(value: &Value) -> Result<GroupInfo> {
+    Ok(GroupInfo {
+        group_openid: bounded_field(value, "group_openid", 256)?,
+        group_name: bounded_field(value, "group_name", 256)?,
+        group_member_num: bounded_count(value, "group_member_num")?,
+    })
+}
+
+fn parse_group_member_page(value: &Value) -> Result<GroupMemberPage> {
+    let rows = value["members"]
+        .as_array()
+        .or_else(|| value["list"].as_array())
+        .filter(|rows| rows.len() <= 30)
+        .ok_or_else(|| anyhow::Error::new(OfficialApiError::invalid_response()))?;
+    let mut list = Vec::with_capacity(rows.len());
+    for row in rows {
+        list.push(parse_group_member(row)?);
+    }
+    let next_cursor = value["next_cursor"]
+        .as_str()
+        .filter(|cursor| cursor.len() <= 512)
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow::Error::new(OfficialApiError::invalid_response()))?;
+    Ok(GroupMemberPage { list, next_cursor })
+}
+
+fn parse_group_member(value: &Value) -> Result<GroupMember> {
+    Ok(GroupMember {
+        member_openid: bounded_field(value, "member_openid", 256)?,
+        bot: value["bot"]
+            .as_bool()
+            .ok_or_else(|| anyhow::Error::new(OfficialApiError::invalid_response()))?,
+        union_openid: optional_bounded_field(value, "union_openid", 256),
+        username: optional_bounded_field(value, "username", 128),
+        joined_at: optional_bounded_field(value, "joined_at", 64),
+        role: optional_bounded_field(value, "member_role", 32),
+        mute_expire_time: optional_bounded_field(value, "mute_expire_at", 64),
+    })
+}
+
+fn parse_group_restrictions(value: &Value) -> Result<GroupRestrictChatSetting> {
+    let rule = &value["global_rule"];
+    let mode = bounded_field(rule, "mode", 32)?;
+    if !matches!(mode.as_str(), "none" | "always" | "schedule") {
+        return Err(anyhow::Error::new(OfficialApiError::invalid_response()));
+    }
+    let schedule_rows = rule["schedule_rules"]
+        .as_array()
+        .filter(|rows| rows.len() <= 100)
+        .ok_or_else(|| anyhow::Error::new(OfficialApiError::invalid_response()))?;
+    let mut schedule_rules = Vec::with_capacity(schedule_rows.len());
+    for row in schedule_rows {
+        schedule_rules.push(GlobalMuteScheduleRule {
+            task_id: bounded_field(row, "task_id", 128)?,
+            start_at: bounded_field(row, "start_at", 64)?,
+            end_at: bounded_field(row, "end_at", 64)?,
+            enabled: row["enabled"]
+                .as_bool()
+                .ok_or_else(|| anyhow::Error::new(OfficialApiError::invalid_response()))?,
+        });
+    }
+    let recurring_rows = rule["recurring_rules"]
+        .as_array()
+        .filter(|rows| rows.len() <= 100)
+        .ok_or_else(|| anyhow::Error::new(OfficialApiError::invalid_response()))?;
+    let mut recurring_rules = Vec::with_capacity(recurring_rows.len());
+    for row in recurring_rows {
+        let weekdays = row["weekdays"]
+            .as_array()
+            .filter(|days| days.len() <= 7)
+            .ok_or_else(|| anyhow::Error::new(OfficialApiError::invalid_response()))?
+            .iter()
+            .map(|day| {
+                day.as_u64()
+                    .and_then(|day| u8::try_from(day).ok())
+                    .filter(|day| (1..=7).contains(day))
+                    .ok_or_else(|| anyhow::Error::new(OfficialApiError::invalid_response()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        recurring_rules.push(GlobalMuteRecurringRule {
+            task_id: bounded_field(row, "task_id", 128)?,
+            weekdays,
+            start_time: bounded_field(row, "start_time", 8)?,
+            end_time: bounded_field(row, "end_time", 8)?,
+            enabled: row["enabled"]
+                .as_bool()
+                .ok_or_else(|| anyhow::Error::new(OfficialApiError::invalid_response()))?,
+        });
+    }
+    let rows = value["members"]
+        .as_array()
+        .filter(|rows| rows.len() <= 500)
+        .ok_or_else(|| anyhow::Error::new(OfficialApiError::invalid_response()))?;
+    let mut members = Vec::with_capacity(rows.len());
+    for row in rows {
+        members.push(GroupMemberRestriction {
+            member_openid: bounded_field(row, "member_openid", 256)?,
+            mute_expire_at: optional_bounded_field(row, "mute_expire_at", 64),
+            username: optional_bounded_field(row, "username", 128),
+            union_openid: optional_bounded_field(row, "union_openid", 256),
+        });
+    }
+    Ok(GroupRestrictChatSetting {
+        group_openid: optional_bounded_field(value, "group_openid", 256),
+        global_rule: GlobalMuteRule {
+            mode,
+            schedule_rules,
+            recurring_rules,
+        },
+        members,
+    })
+}
+
+fn bounded_count(value: &Value, name: &str) -> Result<u64> {
+    value[name]
+        .as_u64()
+        .filter(|count| *count <= 10_000_000)
+        .ok_or_else(|| anyhow::Error::new(OfficialApiError::invalid_response()))
+}
+
+fn query_path<'a, I>(path: &str, params: I) -> String
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    let mut out = path.to_owned();
+    let mut first = true;
+    for (key, value) in params {
+        out.push(if first { '?' } else { '&' });
+        first = false;
+        out.push_str(&query_escape(key));
+        out.push('=');
+        out.push_str(&query_escape(value));
+    }
+    out
+}
+
+fn active_text_body(content: &str) -> Value {
+    json!({"msg_type":0,"content":content})
+}
+
+fn query_escape(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 fn bounded_field(value: &Value, name: &str, max_chars: usize) -> Result<String> {
@@ -980,6 +1319,73 @@ mod tests {
     };
 
     #[test]
+    fn parses_bounded_group_member_and_mute_state_responses() {
+        let permissions = parse_group_bot_state(&json!({
+            "member_openid":"bot",
+            "joined_at":"2026-12-17T00:00:00+08:00",
+            "allow_proactive_msg":true,
+            "recv_msg_setting":"only_mention",
+            "member_role":"admin",
+            "admin_permissions":[
+                {"permission":"remove_member","group_authorized":true},
+                {"permission":"future_permission","group_authorized":false}
+            ]
+        }))
+        .unwrap();
+        assert!(permissions.is_admin_or_owner());
+        assert!(permissions.allows("remove_member"));
+        assert!(!permissions.allows("future_permission"));
+        assert!(!permissions.allows("recall_others_message"));
+
+        let group = parse_group_info(&json!({
+            "group_openid":"g",
+            "group_name":"测试群",
+            "group_member_num":30
+        }))
+        .unwrap();
+        assert_eq!(group.group_member_num, 30);
+
+        let page = parse_group_member_page(&json!({
+            "members":[{"member_openid":"m","username":"昵称","member_role":"member","bot":false,"joined_at":"2026-12-17T00:00:00Z"}],
+            "next_cursor":"cursor-2"
+        })).unwrap();
+        assert_eq!(page.list[0].username.as_deref(), Some("昵称"));
+        assert_eq!(page.next_cursor, "cursor-2");
+        assert!(
+            parse_group_member_page(&json!({
+                "members":[], "next_cursor": 3
+            }))
+            .is_err()
+        );
+
+        let mute = parse_group_restrictions(&json!({
+            "global_rule": {
+                "mode":"schedule",
+                "schedule_rules":[{"task_id":"t1","start_at":"2026-12-17T01:00:00Z","end_at":"2026-12-17T02:00:00Z","enabled":true}],
+                "recurring_rules":[{"task_id":"t2","weekdays":[1,7],"start_time":"23:00","end_time":"01:00","enabled":false}]
+            },
+            "members":[{"member_openid":"m","mute_expire_at":"2026-12-17T02:00:00Z","username":"昵称"}]
+        })).unwrap();
+        assert_eq!(
+            mute.global_rule.recurring_rules[0].weekdays.as_slice(),
+            &[1, 7]
+        );
+        assert_eq!(mute.members[0].member_openid, "m");
+    }
+
+    #[test]
+    fn member_list_cursor_is_query_encoded_and_active_message_has_no_reply_fields() {
+        assert_eq!(
+            query_path("/v2/groups/g/members", [("cursor", "a+/=")]),
+            "/v2/groups/g/members?cursor=a%2B%2F%3D"
+        );
+        assert_eq!(
+            active_text_body("welcome"),
+            json!({"msg_type":0,"content":"welcome"})
+        );
+    }
+
+    #[test]
     fn migrates_only_the_exact_legacy_openapi_host() {
         let mut config = Official::default();
         config.base_url = LEGACY_BASE_URL.into();
@@ -1123,7 +1529,7 @@ mod tests {
         let captured = Arc::new(Mutex::new(Vec::new()));
         let captured_requests = captured.clone();
         let server = thread::spawn(move || {
-            let body = br#"{"member_openid":"bot","joined_at":"2026-12-12T00:00:00+08:00","allow_proactive_msg":false,"recv_msg_setting":"only_mention","member_role":"admin"}"#;
+            let body = br#"{"member_openid":"bot","joined_at":"2026-12-12T00:00:00+08:00","allow_proactive_msg":false,"recv_msg_setting":"only_mention","member_role":"admin","admin_permissions":[]}"#;
             let mut requests = Vec::new();
             let first_request_deadline = std::time::Instant::now() + Duration::from_secs(2);
             let mut first_request_seen = false;

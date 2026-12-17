@@ -6,7 +6,7 @@ use crate::{
     store::{MemoryEmbedding, MemoryKind, ProactiveAction, Settings, Store},
     types::{
         Channel, Event, GroupEventKind, GroupRole, OfficialConnectionState, OfficialGroupEvent,
-        Scene, now, session_key, truncate,
+        OfficialMemberEvent, Scene, now, session_key, truncate,
     },
     voice::VoiceClient,
 };
@@ -72,6 +72,7 @@ enum GeneratedReply {
 pub enum OfficialGatewayEvent {
     Group(OfficialGroupEvent, Option<Event>),
     Message(Event),
+    Member(OfficialMemberEvent),
 }
 
 struct OfficialIngressItem {
@@ -246,6 +247,21 @@ impl Engine {
             })
             .map_err(|_| anyhow::anyhow!("official group event queue is unavailable"))?;
         Ok(receipt_rx)
+    }
+    pub async fn enqueue_official_member_event(&self, event: OfficialMemberEvent) -> Result<()> {
+        let slot = self
+            .official_ingress
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let sender = slot
+            .as_ref()
+            .context("official group worker is not running")?;
+        sender
+            .try_send(OfficialIngressItem {
+                event: OfficialGatewayEvent::Member(event),
+                receipt: None,
+            })
+            .map_err(|_| anyhow::anyhow!("official member event queue is unavailable"))
     }
     async fn route_official_group_event(
         &self,
@@ -536,6 +552,15 @@ impl Engine {
                     error
                 }),
             OfficialGatewayEvent::Message(event) => self.submit(event).await,
+            OfficialGatewayEvent::Member(event) => self
+                .handle_official_member_event(&event)
+                .await
+                .map_err(|error| {
+                    let scope = session_key(&Channel::Official, &Scene::Group, &event.group_openid);
+                    self.store
+                        .trace(&scope, "official_member_event_error", &error.to_string());
+                    error
+                }),
         };
         result
     }
@@ -2264,6 +2289,8 @@ mod tests {
                     "checked_at": now(),
                 })
                 .to_string(),
+                welcome_enabled: false,
+                welcome_template: String::new(),
                 updated_at: now(),
             })
             .unwrap();

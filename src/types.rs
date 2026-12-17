@@ -113,6 +113,47 @@ pub struct OfficialGroupEvent {
     pub mentions_bot: bool,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum OfficialMemberEventKind {
+    GroupMemberAdd,
+    GroupMemberRemove,
+    GroupJoinRequest,
+}
+
+impl OfficialMemberEventKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GroupMemberAdd => "GROUP_MEMBER_ADD",
+            Self::GroupMemberRemove => "GROUP_MEMBER_REMOVE",
+            Self::GroupJoinRequest => "GROUP_JOIN_REQUEST",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OfficialMemberEvent {
+    pub dispatch_sequence: Option<u64>,
+    pub event_kind: OfficialMemberEventKind,
+    pub group_openid: String,
+    pub member_openid: String,
+    pub operator_openid: Option<String>,
+    pub join_request_id: Option<String>,
+    pub timestamp: i64,
+}
+
+impl OfficialMemberEvent {
+    pub fn dedupe_key(&self) -> String {
+        format!(
+            "{}:{}:{}:{}",
+            self.group_openid,
+            self.event_kind.as_str(),
+            self.member_openid,
+            self.timestamp
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OfficialGroupTiming {
     /// Full precision of the authenticated QQ payload, for answer provenance.
